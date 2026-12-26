@@ -1,0 +1,156 @@
+/// Comprehensive headless UI & logic tests for Blood Launcher (runs locally without NDK).
+namespace launcher_core
+
+priv fn sample_apps() -> State {
+    let s = State {}
+    let items: [(str, str, str, bool); 6] = [
+        ("Camera",     "com.sec.android.app.camera",  ".Camera", true),
+        ("CamScanner", "com.intsig.camscanner",       ".Main",   false),
+        ("Brave",      "com.brave.browser",           ".Main",   false),
+        ("GitHub",     "com.github.android",          ".Main",   false),
+        ("Spotify",    "com.spotify.music",           ".Main",   false),
+        ("Terminal",   "com.termux",                  ".Home",   false),
+    ]
+    for i in 0u64..6u64 {
+        let (lbl, pkg, act, sys) = items[i]
+        s.apps.push(AppEntry {
+            index: i.to_u32()
+            label: lbl.clone()
+            label_lower: ascii_lower(lbl)
+            pkg: pkg.clone()
+            pkg_lower: ascii_lower(pkg)
+            activity: act.clone()
+            is_system: sys
+            first_letter: letter_bucket(lbl)
+            icon: ui.ImageId { raw: 0u32 }
+        })
+    }
+    ensure_default_pins(mut s, ["com.sec.android.app.camera", "com.brave.browser"])
+    rebuild_sections(mut s)
+    s
+}
+
+test "fuzzy search ranks exact and prefix hits above package hits" {
+    let s = sample_apps()
+    s.search.set("cam", 3u64, 3u64)
+    rebuild_search(mut s)
+    assert s.search_hits.len() == 2u64
+    assert s.apps[s.search_hits[0u64]].label == "Camera"
+    assert s.apps[s.search_hits[1u64]].label == "CamScanner"
+
+    // Subsequence fuzzy match: "spt" -> Spotify
+    s.search.set("spt", 3u64, 3u64)
+    rebuild_search(mut s)
+    assert s.search_hits.len() == 1u64
+    assert s.apps[s.search_hits[0u64]].label == "Spotify"
+}
+
+test "terminal commands toggle OLED, mono icons, and drawer mode" {
+    let s = sample_apps()
+    assert !s.prefs.oled_mode
+    s.search.set(":oled", 5u64, 5u64)
+    assert run_terminal_command(mut s)
+    assert s.prefs.oled_mode
+
+    assert s.prefs.mono_icons
+    s.search.set(":mono", 5u64, 5u64)
+    assert run_terminal_command(mut s)
+    assert !s.prefs.mono_icons
+
+    s.search.set(":list", 5u64, 5u64)
+    assert run_terminal_command(mut s)
+    assert s.prefs.drawer_list
+    assert s.mode is .Drawer
+}
+
+test "prefs encode and decode round-trips cleanly" {
+    let p = Prefs {
+        oled_mode: true
+        mono_icons: false
+        drawer_list: true
+        show_telemetry: false
+        show_labels: false
+        grid_cols: 5u8
+        home_pkgs: ["com.spotify.music", "com.termux"]
+        dock_pkgs: ["com.brave.browser"]
+        recent_pkgs: ["com.github.android"]
+    }
+    let raw = encode_prefs(p)
+    let p2 = Prefs {}
+    decode_prefs(mut p2, raw)
+    assert p2.oled_mode
+    assert !p2.mono_icons
+    assert p2.drawer_list
+    assert !p2.show_telemetry
+    assert !p2.show_labels
+    assert p2.grid_cols == 5u8
+    assert p2.home_pkgs.len() == 2u64
+    assert p2.home_pkgs[0u64] == "com.spotify.music"
+    assert p2.dock_pkgs.len() == 1u64
+    assert p2.recent_pkgs[0u64] == "com.github.android"
+}
+
+test "binary telemetry and app entry wire decoding" {
+    let s = sample_apps()
+    let pkt = std.bytes.Bytes.with_capacity(16u64)
+    pkt.push_byte(23u8)  // hour
+    pkt.push_byte(45u8)  // minute
+    pkt.push_byte(6u8)   // sat
+    pkt.push_byte(12u8)  // dec
+    pkt.push_byte(26u8)  // day
+    pkt.push_byte(88u8)  // bat
+    pkt.push_byte(1u8)   // charging
+    pkt.push_byte(120u8) // hz
+    pkt.push_u32_le(3200u32)
+    pkt.push_u32_le(7073u32)
+    assert apply_external_event(mut s, EV_TELEMETRY, pkt.view_of())
+    assert s.telemetry.hour == 23u8
+    assert s.telemetry.minute == 45u8
+    assert s.telemetry.battery_pct == 88u8
+    assert s.telemetry.charging
+    assert s.telemetry.ram_avail_mb == 3200u32
+}
+
+test "headless UI renders Home, Drawer, Search, Action Sheet, and Settings cleanly" {
+    let s = sample_apps()
+    let w = ui.Scene.open<Msg>(1024u64, 412.0, 892.0)
+    let sh = ui.FakeShell {}
+
+    // 1. Render Home (wallpaper translucent mode)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // 2. Render Home in OLED pure-black mode
+    s.prefs.oled_mode = true
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // 3. Open App Drawer (Grid + List)
+    let all_btn = ui.key("root").child("home").child("pinned_hdr").child("all_btn")
+    w.input_with(mut s, .Activate { id: all_btn }, draw, on)
+    assert s.mode is .Drawer
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    s.prefs.drawer_list = true
+    rebuild_sections(mut s)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // 4. Open Search and filter "cam"
+    s.mode = .Search
+    s.search.set("cam", 3u64, 3u64)
+    rebuild_search(mut s)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert s.search_hits.len() == 2u64
+
+    // 5. Open Action Sheet for Camera
+    s.action_sheet_app = .Some(0u64)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // 6. Open Settings Sheet
+    s.action_sheet_app = .None
+    s.settings_open = true
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}

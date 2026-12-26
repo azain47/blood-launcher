@@ -1,0 +1,79 @@
+/// Sharp brutalist Blood OKLCH dark + Nothing Crimson visual tokens (0px corners).
+namespace launcher_core
+
+pub const HEX_OLED: u32       = 0x000000u32
+pub const HEX_SUNKEN: u32     = 0x080B0Fu32
+pub const HEX_BASE: u32       = 0x0F1216u32
+pub const HEX_RAISED: u32     = 0x15191Eu32
+pub const HEX_HOVER: u32      = 0x1D232Au32
+pub const HEX_PRESSED: u32    = 0x262E38u32
+pub const HEX_BORDER: u32     = 0x2A3038u32
+pub const HEX_BORDER_HI: u32  = 0x4E5764u32
+pub const HEX_TICK: u32       = 0x5F6976u32
+pub const HEX_TEXT: u32       = 0xDEE2E7u32
+pub const HEX_QUIET: u32      = 0x9A9FA6u32
+pub const HEX_FAINT: u32      = 0x666C74u32
+pub const HEX_ACCENT: u32     = 0xE8605Bu32
+pub const HEX_ACCENT_BG: u32  = 0x3A1818u32
+pub const HEX_UNLIT_DOT: u32  = 0x20252Cu32
+pub const HEX_GRID_LINE: u32  = 0x14181Fu32
+
+pub fn col(rgb: u32, a: f32) -> ui.Color {
+    ui.Color.from_rgb(rgb, a)
+}
+
+pub fn panel_bg(oled: bool) -> ui.Color {
+    if oled { col(HEX_BASE, 1.0) } else { col(0x0D1015u32, 0.88) }
+}
+
+pub fn tile_bg(oled: bool) -> ui.Color {
+    if oled { col(HEX_RAISED, 1.0) } else { col(0x11151Au32, 0.88) }
+}
+
+pub fn mono_font(size_pt: f32, align: ui.TextAlign, tabular: bool) -> ui.Font {
+    ui.Font {
+        size_pt
+        face: ui.FACE_MONO
+        align
+        explicit_face: true
+        tabular_digits: tabular
+    }
+}
+
+pub fn bold_font(size_pt: f32, align: ui.TextAlign) -> ui.Font {
+    ui.Font {
+        size_pt
+        face: ui.FACE_SEMIBOLD
+        align
+        explicit_face: true
+        tabular_digits: true
+    }
+}
+
+/// 0px sharp bordered container style (hits Vulkan's fast AABB shader path).
+pub fn sharp_box_style(bg: ui.Color, border: ui.Color, pad: ui.Insets) -> ui.Style {
+    ui.Style {
+        pad
+        radius: 0.0
+        corners: .Sharp
+        border_w: 1.0
+        bg: .Some(bg)
+        border: .Some(border)
+    }
+}
+
+/// Interactive sharp surface with crisp crimson press highlight.
+pub fn sharp_interactive(bg: ui.Color, border: ui.Color, pad: ui.Insets) -> ui.Style {
+    ui.Style {
+        pad
+        radius: 0.0
+        corners: .Sharp
+        border_w: 1.0
+        bg: .Some(bg)
+        hover_bg: .Some(col(HEX_HOVER, 0.94))
+        pressed_bg: .Some(col(HEX_PRESSED, 0.98))
+        border: .Some(border)
+        hover_border: .Some(col(HEX_BORDER_HI, 1.0))
+        pressed_border: .Some(col(HEX_ACCENT, 1.0))
+    }
+}

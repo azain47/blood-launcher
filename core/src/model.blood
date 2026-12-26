@@ -1,0 +1,484 @@
+/// Core state, data structures, fuzzy search, A-Z grouping, and terminal commands.
+namespace launcher_core
+
+pub struct AppEntry {
+    pub index: u32
+    pub label: str
+    pub label_lower: str
+    pub pkg: str
+    pub pkg_lower: str
+    pub activity: str
+    pub is_system: bool
+    pub first_letter: u8
+    pub icon: ui.ImageId
+}
+
+@derive(Copy, Eq)
+pub struct Telemetry {
+    pub hour: u8 = 12u8
+    pub minute: u8 = 0u8
+    pub weekday: u8 = 6u8
+    pub month: u8 = 12u8
+    pub day: u8 = 26u8
+    pub battery_pct: u8 = 84u8
+    pub charging: bool = false
+    pub refresh_hz: u8 = 120u8
+    pub ram_avail_mb: u32 = 3100u32
+    pub ram_total_mb: u32 = 7073u32
+}
+
+pub struct Prefs {
+    pub oled_mode: bool = false
+    pub mono_icons: bool = true
+    pub drawer_list: bool = false
+    pub show_telemetry: bool = true
+    pub show_labels: bool = true
+    pub grid_cols: u8 = 4u8
+    pub home_pkgs: Vec<str> = []
+    pub dock_pkgs: Vec<str> = []
+    pub recent_pkgs: Vec<str> = []
+}
+
+pub struct DrawerSection {
+    pub letter: u8
+    pub app_indices: Vec<u64>
+    pub y_offset: f32
+}
+
+@derive(Copy, Eq)
+pub enum ScreenMode { Home, Drawer, Search }
+
+pub enum HostAction {
+    Launch { pkg: str, activity: str }
+    AppInfo { pkg: str }
+    Uninstall { pkg: str }
+    SavePrefs { data: str }
+    Haptic { kind: u8 }
+    ExpandShade
+    Refresh
+    SetMono { mono: bool }
+    OpenSettings
+}
+
+@derive(Copy, Eq)
+pub enum Msg {
+    OpenDrawer
+    CloseDrawer
+    OpenSearch
+    CloseSearch
+    LaunchApp(u64)
+    OpenActionSheet(u64)
+    CloseActionSheet
+    PinHomeToggle(u64)
+    PinDockToggle(u64)
+    AppInfo(u64)
+    Uninstall(u64)
+    SetDrawerList(bool)
+    ToggleSettings
+    CloseSettings
+    ToggleOled
+    ToggleMono
+    ToggleTelemetry
+    ToggleLabels
+    ToggleGridCols
+    RefreshAll
+    ClearSearch
+    SubmitSearch
+    JumpLetter(u8)
+    ScrubRail(u8)
+    EndRailScrub
+    ExpandShade
+    GoHome
+    Noop
+}
+
+pub struct State {
+    pub apps: Vec<AppEntry> = []
+    pub staging_apps: Vec<AppEntry> = []
+    pub sections: Vec<DrawerSection> = []
+    pub search_hits: Vec<u64> = []
+    pub prefs: Prefs = Prefs {}
+    pub telemetry: Telemetry = Telemetry {}
+    pub mode: ScreenMode = .Home
+    pub search: ui.android.Editor = make_search_editor()
+    pub action_sheet_app: Option<u64> = .None
+    pub settings_open: bool = false
+    pub active_letter: u8 = 65u8
+    pub rail_scrubbing: bool = false
+    pub pending_scroll_y: Option<f32> = .None
+    pub insets: ui.android.Insets = ui.android.Insets.zero()
+    pub ime_bottom: f32 = 0.0
+    pub last_dock_slot: u64 = 1u64
+    pub cmd_feedback: str = ""
+    pub pending_actions: Vec<HostAction> = []
+    pub press_app: Option<u64> = .None
+    pub press_start_ns: u64 = 0u64
+    pub press_x: f32 = 0.0
+    pub press_y: f32 = 0.0
+    pub long_press_fired: bool = false
+    pub swipe_active: bool = false
+    pub swipe_start_x: f32 = 0.0
+    pub swipe_start_y: f32 = 0.0
+    pub swipe_dy: f32 = 0.0
+    pub now_ns: u64 = 0u64
+    pub vp_w: f32 = 412.0
+    pub vp_h: f32 = 892.0
+    pub icon_upload_rev: u64 = 0u64
+}
+
+pub fn make_search_editor() -> ui.android.Editor {
+    ui.android.Editor {
+        placeholder: "search apps or :cmd"
+        hint_rgb: HEX_FAINT
+        keyboard: .Plain
+        action: .Search
+        height: 44.0
+        line_height: 20.0
+        size: 13.5
+        face: ui.FACE_MONO
+        rgb: HEX_TEXT
+        caret_rgb: .Some(HEX_ACCENT)
+    }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    try { b.to_str()? } catch { std.Malformed => s.clone() }
+}
+
+pub fn letter_bucket(label: str) -> u8 {
+    for i in 0u64..label.len() {
+        let b = label.byte(i)
+        if b >= 97u8 && b <= 122u8 { return b - 32u8 }
+        if b >= 65u8 && b <= 90u8 { return b }
+        if b > 32u8 { return 35u8 }
+    }
+    35u8
+}
+
+pub fn find_app_by_pkg(s: State, pkg: str) -> Option<u64> {
+    for i in 0u64..s.apps.len() {
+        if s.apps[i].pkg == pkg { return .Some(i) }
+    }
+    .None
+}
+
+pub fn contains_str(list: Vec<str>, target: str) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == target { return true }
+    }
+    false
+}
+
+pub fn remove_str(mut list: Vec<str>, target: str) -> bool {
+    let keep: Vec<str> = []
+    let removed = false
+    for i in 0u64..list.len() {
+        if list[i] == target {
+            removed = true
+        } else {
+            keep.push(list[i].clone())
+        }
+    }
+    list = move keep
+    removed
+}
+
+pub fn push_recent(mut s: State, pkg: str) {
+    let next: Vec<str> = [pkg.clone()]
+    for i in 0u64..s.prefs.recent_pkgs.len() {
+        if next.len() >= 8u64 { break }
+        let cur = s.prefs.recent_pkgs[i]
+        if cur != pkg { next.push(cur.clone()) }
+    }
+    s.prefs.recent_pkgs = move next
+}
+
+/// Populate sensible initial home pins & dock slots once apps arrive if user has none saved.
+pub fn ensure_default_pins(mut s: State, default_dock: Vec<str>) {
+    if s.prefs.dock_pkgs.is_empty() {
+        for i in 0u64..default_dock.len() {
+            if s.prefs.dock_pkgs.len() >= 4u64 { break }
+            let pkg = default_dock[i]
+            if find_app_by_pkg(s, pkg) is .Some(_) && !contains_str(s.prefs.dock_pkgs, pkg) {
+                s.prefs.dock_pkgs.push(pkg.clone())
+            }
+        }
+        // Fallback fill from installed apps
+        for i in 0u64..s.apps.len() {
+            if s.prefs.dock_pkgs.len() >= 4u64 { break }
+            let pkg = s.apps[i].pkg
+            if !contains_str(s.prefs.dock_pkgs, pkg) {
+                s.prefs.dock_pkgs.push(pkg.clone())
+            }
+        }
+    }
+    if s.prefs.home_pkgs.is_empty() {
+        let cap: u64 = (s.prefs.grid_cols.to_u64()) * 2u64
+        for i in 0u64..s.apps.len() {
+            if s.prefs.home_pkgs.len() >= cap { break }
+            let pkg = s.apps[i].pkg
+            if !contains_str(s.prefs.dock_pkgs, pkg) && !contains_str(s.prefs.home_pkgs, pkg) {
+                s.prefs.home_pkgs.push(pkg.clone())
+            }
+        }
+    }
+}
+
+/// Group all apps alphabetically into `// A`..`// Z`, `// #` and precompute scroll offsets.
+pub fn rebuild_sections(mut s: State) {
+    let secs: Vec<DrawerSection> = []
+    let y: f32 = 0.0
+    let cols: u64 = if s.prefs.grid_cols >= 5u8 { 5u64 } else { 4u64 }
+    let drawer_w = std.num.max<f32>(240.0, s.vp_w - 60.0)
+    let tile_gap: f32 = 8.0
+    let tile_w = (drawer_w - tile_gap * (cols.to_f32() - 1.0)) / cols.to_f32()
+    let grid_row_h = tile_w + if s.prefs.show_labels { 26.0 } else { 10.0 }
+    let list_row_h: f32 = 56.0
+    let header_h: f32 = 28.0
+
+    for i in 0u64..s.apps.len() {
+        let ch = s.apps[i].first_letter
+        let found = false
+        for si in 0u64..secs.len() {
+            if secs[si].letter == ch {
+                secs[si].app_indices.push(i)
+                found = true
+                break
+            }
+        }
+        if !found {
+            secs.push(DrawerSection { letter: ch, app_indices: [i], y_offset: 0.0 })
+        }
+    }
+
+    for si in 0u64..secs.len() {
+        secs[si].y_offset = y
+        let cnt = secs[si].app_indices.len()
+        if s.prefs.drawer_list {
+            y = y + header_h + (cnt.to_f32() * list_row_h) + 12.0
+        } else {
+            let rows = (cnt + cols - 1u64) / cols
+            y = y + header_h + (rows.to_f32() * grid_row_h) + 14.0
+        }
+    }
+    s.sections = move secs
+    if !s.sections.is_empty() {
+        s.active_letter = s.sections[0u64].letter
+    }
+}
+
+/// Score a single app against lowercase query `q`; returns 0 on no match.
+pub fn score_match(label_l: str, pkg_l: str, q: str) -> u32 {
+    if q.is_empty() { return 1u32 }
+    if label_l == q { return 2000u32 }
+    if label_l.starts_with(q) { return 1200u32 - std.num.min<u32>(label_l.len().to_u32(), 200u32) }
+
+    // Word-boundary prefix match (e.g. "cam" -> "Google Camera")
+    let prev_sep = false
+    for i in 0u64..label_l.len() {
+        let b = label_l.byte(i)
+        if b == 32u8 || b == 45u8 || b == 95u8 || b == 46u8 {
+            prev_sep = true
+        } else {
+            if prev_sep && i + q.len() <= label_l.len() {
+                let ok = true
+                for j in 0u64..q.len() {
+                    if label_l.byte(i + j) != q.byte(j) { ok = false; break }
+                }
+                if ok { return 850u32 - std.num.min<u32>(i.to_u32(), 100u32) }
+            }
+            prev_sep = false
+        }
+    }
+
+    if label_l.contains(q) { return 500u32 }
+
+    // Ordered subsequence fuzzy match (e.g. "ytm" -> "YouTube Music")
+    let qi: u64 = 0u64
+    for i in 0u64..label_l.len() {
+        if qi < q.len() && label_l.byte(i) == q.byte(qi) {
+            qi += 1u64
+        }
+    }
+    if qi == q.len() { return 260u32 }
+
+    if pkg_l.contains(q) { return 140u32 }
+    0u32
+}
+
+pub fn rebuild_search(mut s: State) {
+    let raw = s.search.value.trim()
+    let q = ascii_lower(raw)
+    s.search_hits.clear()
+    if q.is_empty() || q.starts_with(":") {
+        return
+    }
+    let scored: Vec<(u32, u64)> = []
+    for i in 0u64..s.apps.len() {
+        let sc = score_match(s.apps[i].label_lower, s.apps[i].pkg_lower, q)
+        if sc > 0u32 {
+            scored.push((sc, i))
+        }
+    }
+    // Simple insertion sort (N <= ~300, tiny and allocation-free)
+    for i in 1u64..scored.len() {
+        let cur = scored[i]
+        let j = i
+        while j > 0u64 && scored[j - 1u64].0 < cur.0 {
+            scored[j] = scored[j - 1u64]
+            j -= 1u64
+        }
+        scored[j] = cur
+    }
+    for i in 0u64..scored.len() {
+        if i >= 24u64 { break }
+        s.search_hits.push(scored[i].1)
+    }
+}
+
+pub fn save_prefs_action(mut s: State) {
+    s.pending_actions.push(.SavePrefs { data: encode_prefs(s.prefs) })
+}
+
+/// Execute terminal commands typed with leading `:` in the search bar.
+pub fn run_terminal_command(mut s: State) -> bool {
+    let raw = ascii_lower(s.search.value.trim())
+    if !raw.starts_with(":") { return false }
+    if raw == ":cfg" || raw == ":config" || raw == ":settings" {
+        s.settings_open = true
+        s.mode = .Home
+        s.search.set("", 0u64, 0u64)
+        s.cmd_feedback = ""
+        return true
+    }
+    if raw == ":oled" {
+        s.prefs.oled_mode = !s.prefs.oled_mode
+        save_prefs_action(mut s)
+        s.cmd_feedback = if s.prefs.oled_mode { "OLED BLACK // ON" } else { "WALLPAPER // ON" }
+        s.search.set("", 0u64, 0u64)
+        s.mode = .Home
+        return true
+    }
+    if raw == ":mono" || raw == ":icons" {
+        s.prefs.mono_icons = !s.prefs.mono_icons
+        s.pending_actions.push(.SetMono { mono: s.prefs.mono_icons })
+        save_prefs_action(mut s)
+        s.cmd_feedback = if s.prefs.mono_icons { "ICONS // MONO" } else { "ICONS // COLOR" }
+        s.search.set("", 0u64, 0u64)
+        s.mode = .Home
+        return true
+    }
+    if raw == ":grid" {
+        s.prefs.drawer_list = false
+        rebuild_sections(mut s)
+        save_prefs_action(mut s)
+        s.mode = .Drawer
+        s.search.set("", 0u64, 0u64)
+        return true
+    }
+    if raw == ":list" {
+        s.prefs.drawer_list = true
+        rebuild_sections(mut s)
+        save_prefs_action(mut s)
+        s.mode = .Drawer
+        s.search.set("", 0u64, 0u64)
+        return true
+    }
+    if raw == ":ram" || raw == ":apps" || raw == ":reload" {
+        s.pending_actions.push(.Refresh)
+        s.cmd_feedback = "SYNC // REFRESHED"
+        s.search.set("", 0u64, 0u64)
+        s.mode = .Home
+        return true
+    }
+    if raw == ":sys" {
+        s.pending_actions.push(.OpenSettings)
+        s.search.set("", 0u64, 0u64)
+        s.mode = .Home
+        return true
+    }
+    s.cmd_feedback = "UNKNOWN CMD (TRY :cfg :oled :mono :grid :list :ram :sys)"
+    true
+}
+
+pub fn weekday_name(w: u8) -> str {
+    match w {
+        0u8 => "SUN"
+        1u8 => "MON"
+        2u8 => "TUE"
+        3u8 => "WED"
+        4u8 => "THU"
+        5u8 => "FRI"
+        _ => "SAT"
+    }
+}
+
+pub fn month_name(m: u8) -> str {
+    match m {
+        1u8 => "JAN"
+        2u8 => "FEB"
+        3u8 => "MAR"
+        4u8 => "APR"
+        5u8 => "MAY"
+        6u8 => "JUN"
+        7u8 => "JUL"
+        8u8 => "AUG"
+        9u8 => "SEP"
+        10u8 => "OCT"
+        11u8 => "NOV"
+        _ => "DEC"
+    }
+}
+
+pub fn two_digit(n: u8) -> str {
+    if n < 10u8 { "0${n}" } else { "${n}" }
+}
+
+pub fn format_ram_gb(mb: u32) -> str {
+    let tenths = (mb.to_u64() * 10u64) / 1024u64
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "${whole}.${frac}G"
+}
+
+pub fn monogram(label: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(2u64)
+    for i in 0u64..label.len() {
+        let ch = label.byte(i)
+        if ch >= 97u8 && ch <= 122u8 {
+            b.push_byte(ch - 32u8)
+        } else if (ch >= 65u8 && ch <= 90u8) || (ch >= 48u8 && ch <= 57u8) {
+            b.push_byte(ch)
+        }
+        if b.len() >= 2u64 { break }
+    }
+    if b.is_empty() { return "[]" }
+    try { b.to_str()? } catch { std.Malformed => "[]" }
+}
+
+pub fn letter_str(ch: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(1u64)
+    b.push_byte(ch)
+    try { b.to_str()? } catch { std.Malformed => "#" }
+}
+
+/// Find the closest section Y offset for an A-Z scrubber letter.
+pub fn section_y_for_letter(s: State, target: u8) -> Option<(u8, f32)> {
+    if s.sections.is_empty() { return .None }
+    for i in 0u64..s.sections.len() {
+        if s.sections[i].letter >= target {
+            return .Some((s.sections[i].letter, s.sections[i].y_offset))
+        }
+    }
+    let last = s.sections.len() - 1u64
+    .Some((s.sections[last].letter, s.sections[last].y_offset))
+}

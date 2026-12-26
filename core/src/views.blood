@@ -1,0 +1,1045 @@
+/// Full sharp brutalist launcher views (01 Home, 02 App Drawer, 03 Search, Action Sheet, Settings)
+/// and message reducer with 120 Hz spring animations.
+namespace launcher_core
+
+pub fn search_field_id() -> ui.Id {
+    ui.key("root").child("search_layer").child("search_box").child("query_field")
+}
+
+pub fn drawer_scroll_id() -> ui.Id {
+    ui.key("root").child("drawer_layer").child("drawer_body").child("drawer_scroll")
+}
+
+/// Top-level Blood UI draw function: layers Home, Drawer, Search, Action Sheet, and Settings.
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let vw = if vp.w > 1.0 { vp.w } else { s.vp_w }
+    let vh = if vp.h > 1.0 { vp.h } else { s.vp_h }
+
+    let drawer_t = v.spring("drawer_t", if s.mode is .Drawer { 1.0 } else { 0.0 }, ui.motion.SETTLE)
+    let search_t = v.spring("search_t", if s.mode is .Search { 1.0 } else { 0.0 }, ui.motion.SWIFT)
+    let sheet_t  = v.spring("sheet_t",  if s.action_sheet_app is .Some(_) { 1.0 } else { 0.0 }, ui.motion.SNAP)
+    let cfg_t    = v.spring("cfg_t",    if s.settings_open { 1.0 } else { 0.0 }, ui.motion.SNAP)
+
+    // Root background: pure OLED black or clear over live Android wallpaper (with subtle scrim)
+    let root_bg = if s.prefs.oled_mode {
+        col(HEX_OLED, 1.0)
+    } else {
+        col(HEX_SUNKEN, 0.24)
+    }
+    let root_st = v.style(ui.Style { bg: .Some(root_bg) })
+
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        // Keyboard Escape / Android Back unwinds layers cleanly
+        if s.action_sheet_app is .Some(_) {
+            v.key(.Escape, ui.Mods {}, .CloseActionSheet)
+        } else if s.settings_open {
+            v.key(.Escape, ui.Mods {}, .CloseSettings)
+        } else if s.mode is .Search {
+            v.key(.Escape, ui.Mods {}, .CloseSearch)
+        } else if s.mode is .Drawer {
+            v.key(.Escape, ui.Mods {}, .CloseDrawer)
+        }
+
+        // Optional crisp architectural grid on OLED pure-black mode
+        if s.prefs.oled_mode {
+            draw_oled_grid(mut v, vw, vh)
+        }
+
+        // 01 // HOME SCREEN (subtle scale-back while Drawer/Search slides over it)
+        let cover_t = std.num.max<f32>(drawer_t, search_t)
+        let home_scale = 1.0 - 0.03 * cover_t
+        let home_alpha = 1.0 - 0.55 * cover_t
+        draw_home_screen(s, mut v, vw, vh, home_scale, home_alpha)
+
+        // 02 // APP DRAWER SHEET (spring slide-up)
+        if drawer_t > 0.01 {
+            draw_drawer_layer(s, mut v, vw, vh, drawer_t)
+        }
+
+        // 03 // INSTANT SEARCH LAYER
+        if search_t > 0.01 {
+            draw_search_layer(s, mut v, vw, vh, search_t)
+        }
+
+        // LONG-PRESS ACTION SHEET OVERLAY
+        if sheet_t > 0.01 {
+            if s.action_sheet_app is .Some(app_idx) {
+                if app_idx < s.apps.len() {
+                    draw_action_sheet(s, mut v, app_idx, sheet_t)
+                }
+            }
+        }
+
+        // SETTINGS SHEET OVERLAY
+        if cfg_t > 0.01 {
+            draw_settings_sheet(s, mut v, cfg_t)
+        }
+    }
+}
+
+priv fn draw_home_screen(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32, scale: f32, alpha: f32) {
+    let pad_x: f32 = 16.0
+    let top_in = std.num.max<f32>(s.insets.top + 10.0, 38.0)
+    let bot_in = std.num.max<f32>(s.insets.bottom + 10.0, 22.0)
+    let inner_w = std.num.max<f32>(260.0, vw - pad_x * 2.0)
+    let home_st = v.style(ui.Style {
+        pad: ui.Insets { left: pad_x, top: top_in, right: pad_x, bottom: bot_in, specified: true }
+        scale
+        opacity: alpha
+    })
+
+    v.col("home", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: home_st }) { mut v =>
+        // --- 1. UPPER TELEMETRY MODULE (0px sharp rectangle + crimson status pixel) ---
+        if s.prefs.show_telemetry {
+            draw_telemetry_module(s, mut v)
+        }
+
+        // --- 2. INLINE COMMAND FEEDBACK BANNER (after :oled / :mono / :ram) ---
+        if !s.cmd_feedback.is_empty() {
+            let fb_st = v.style(sharp_box_style(col(HEX_ACCENT_BG, 0.92), col(HEX_ACCENT, 1.0), ui.Insets.xy(12.0, 8.0)))
+            let fb_txt = v.style(ui.Style {
+                font: mono_font(10.5, .Left, true)
+                color: .Some(col(HEX_ACCENT, 1.0))
+            })
+            v.row("cmd_fb", ui.Box { h: .Hug, align: .Center, style: fb_st }) { mut v =>
+                v.on_click(.GoHome)
+                v.text("msg", "> ${s.cmd_feedback}", fb_txt)
+            }
+        }
+
+        // --- 3. BREATHING SPACE OVER WALLPAPER (swipe up -> drawer, swipe down -> shade) ---
+        let sys_st = v.style(ui.Style {
+            font: mono_font(9.0, .Right, true)
+            color: .Some(col(HEX_FAINT, 0.72))
+        })
+        v.col("wallpaper_zone", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .End }) { mut v =>
+            v.text("sys_tag", "SYS // VK1.1 · ${s.apps.len()} APPS", sys_st)
+        }
+
+        // --- 4. PINNED APP GRID HEADER + QUICK [ALL] / [CFG] BUTTONS ---
+        let hdr_lbl = v.style(ui.Style {
+            font: mono_font(10.0, .Left, true)
+            color: .Some(col(HEX_ACCENT, 1.0))
+        })
+        let rule_st = v.style(ui.Style { corners: .Sharp, bg: .Some(col(HEX_BORDER, 1.0)) })
+        let chip_st = v.style(sharp_interactive(panel_bg(s.prefs.oled_mode), col(HEX_BORDER, 1.0), ui.Insets.xy(8.0, 3.0)))
+        let chip_txt = v.style(ui.Style {
+            font: mono_font(9.5, .Center, true)
+            color: .Some(col(HEX_QUIET, 1.0))
+        })
+        v.row("pinned_hdr", ui.Box { h: .Fixed(24.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.text("t", "// PINNED", hdr_lbl)
+            v.rect("r", ui.Box { w: .Fill, h: .Fixed(1.0), style: rule_st })
+            v.row("all_btn", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, style: chip_st }) { mut v =>
+                v.on_click(.OpenDrawer)
+                v.text("l", "ALL [${s.apps.len()}]", chip_txt)
+            }
+            v.row("cfg_btn", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, style: chip_st }) { mut v =>
+                v.on_click(.ToggleSettings)
+                v.text("l", "CFG", chip_txt)
+            }
+        }
+
+        // --- 5. PINNED 4x2 (OR 5x2) SHARP SQUARE APP GRID ---
+        draw_pinned_grid(s, mut v, inner_w)
+
+        // --- 6. SHARP TERMINAL SEARCH PROMPT (> █ search apps or :cmd) ---
+        draw_home_search_bar(s, mut v)
+
+        // --- 7. SHARP 4-SLOT SEGMENTED DOCK BAR ---
+        draw_home_dock(s, mut v, inner_w)
+    }
+}
+
+priv fn draw_telemetry_module(s: State, mut v: ui.View<Msg>) {
+    let t = s.telemetry
+    let card_st = v.style(sharp_interactive(panel_bg(s.prefs.oled_mode), col(HEX_BORDER, 1.0), ui.Insets.xy(14.0, 12.0)))
+    let faint_st = v.style(ui.Style { font: mono_font(8.5, .Left, true), color: .Some(col(HEX_FAINT, 1.0)) })
+    let date_st  = v.style(ui.Style { font: mono_font(10.5, .Left, true), color: .Some(col(HEX_TEXT, 1.0)) })
+    let stat_st  = v.style(ui.Style { font: mono_font(9.5, .Left, true), color: .Some(col(HEX_QUIET, 1.0)) })
+    let div_st   = v.style(ui.Style { corners: .Sharp, bg: .Some(col(HEX_BORDER, 1.0)) })
+    let px_red   = v.style(ui.Style { corners: .Sharp, bg: .Some(col(HEX_ACCENT, 1.0)) })
+
+    let date_str = "${weekday_name(t.weekday)} // ${month_name(t.month)} ${two_digit(t.day)}"
+    let chg_mark = if t.charging { "+" } else { "" }
+    let bat_str  = "BAT ${t.battery_pct}%${chg_mark}"
+    let ram_str  = "RAM ${format_ram_gb(t.ram_avail_mb)} FREE"
+
+    v.row("telemetry", ui.Box { h: .Hug, gap: 14.0, align: .Center, style: card_st }) { mut v =>
+        v.on_click(.RefreshAll)
+        // Left: Dot-matrix clock + hardware caption
+        v.col("clk_col", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+            v.row("clk_hdr", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                v.rect("dot", ui.Box { w: .Fixed(4.0), h: .Fixed(4.0), style: px_red })
+                v.text("lbl", "CLK // LOCAL", faint_st)
+            }
+            draw_dot_clock(mut v, t.hour, t.minute)
+            v.text("hz", "${t.refresh_hz}HZ · ADAPTIVE", faint_st)
+        }
+
+        // Center 1px vertical hairline divider
+        v.rect("vdiv", ui.Box { w: .Fixed(1.0), h: .Fixed(78.0), style: div_st })
+
+        // Right: Date + Segmented Battery + RAM Free bar
+        v.col("stat_col", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            v.text("date", date_str, date_st)
+            v.text("bat", bat_str, stat_st)
+            draw_battery_bar(mut v, t.battery_pct)
+            v.text("ram", ram_str, stat_st)
+            draw_ram_bar(mut v, t.ram_avail_mb, t.ram_total_mb)
+        }
+    }
+}
+
+priv fn draw_pinned_grid(s: State, mut v: ui.View<Msg>, inner_w: f32) {
+    let cols: u64 = if s.prefs.grid_cols >= 5u8 { 5u64 } else { 4u64 }
+    let gap: f32 = 10.0
+    let tile_w = (inner_w - gap * (cols.to_f32() - 1.0)) / cols.to_f32()
+    let pinned: Vec<u64> = []
+    for i in 0u64..s.prefs.home_pkgs.len() {
+        if pinned.len() >= cols * 2u64 { break }
+        if find_app_by_pkg(s, s.prefs.home_pkgs[i]) is .Some(idx) {
+            pinned.push(idx)
+        }
+    }
+
+    if pinned.is_empty() {
+        let empty_st = v.style(sharp_box_style(panel_bg(s.prefs.oled_mode), col(HEX_BORDER, 1.0), ui.Insets.all(16.0)))
+        let txt_st = v.style(ui.Style { font: mono_font(11.0, .Center, true), color: .Some(col(HEX_FAINT, 1.0)) })
+        v.row("empty_pins", ui.Box { h: .Fixed(72.0), align: .Center, justify: .Center, style: empty_st }) { mut v =>
+            v.on_click(.OpenDrawer)
+            v.text("msg", "[ SWIPE UP OR TAP TO PIN APPS ]", txt_st)
+        }
+        return
+    }
+
+    let rows = (pinned.len() + cols - 1u64) / cols
+    v.col("pinned_grid", ui.Box { gap: 10.0 }) { mut v =>
+        for r in 0u64..rows {
+            v.row("pr_${r}", ui.Box { gap }) { mut v =>
+                for c in 0u64..cols {
+                    let pos = r * cols + c
+                    if pos < pinned.len() {
+                        let app_idx = pinned[pos]
+                        let is_p = if s.press_app is .Some(pa) { pa == app_idx } else { false }
+                        draw_app_grid_tile(mut v, "p_${app_idx}", app_idx, s.apps[app_idx], tile_w, s.prefs.oled_mode, s.prefs.show_labels, is_p)
+                    } else {
+                        v.spacer("sp_${pos}", .Fixed(tile_w), .Fixed(1.0))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_home_search_bar(s: State, mut v: ui.View<Msg>) {
+    let bar_st = v.style(sharp_interactive(panel_bg(s.prefs.oled_mode), col(HEX_BORDER, 1.0), ui.Insets.xy(14.0, 0.0)))
+    let chev_st = v.style(ui.Style { font: mono_font(14.0, .Left, true), color: .Some(col(HEX_ACCENT, 1.0)) })
+    let cur_st  = v.style(ui.Style { corners: .Sharp, bg: .Some(col(HEX_ACCENT, 1.0)) })
+    let ph_st   = v.style(ui.Style { font: mono_font(11.5, .Left, false), color: .Some(col(HEX_FAINT, 1.0)) })
+    let tag_st  = v.style(ui.Style { font: mono_font(9.0, .Right, true), color: .Some(col(HEX_FAINT, 0.85)) })
+
+    v.row("home_search", ui.Box { h: .Fixed(44.0), align: .Center, gap: 8.0, style: bar_st }) { mut v =>
+        v.on_click(.OpenSearch)
+        v.text("chev", ">", chev_st)
+        v.rect("cursor", ui.Box { w: .Fixed(7.0), h: .Fixed(15.0), style: cur_st })
+        v.text("ph", "search apps or :cmd", ph_st)
+        v.space()
+        v.text("tag", "CMD", tag_st)
+    }
+}
+
+priv fn draw_home_dock(s: State, mut v: ui.View<Msg>, inner_w: f32) {
+    let dock_st = v.style(sharp_box_style(panel_bg(s.prefs.oled_mode), col(HEX_BORDER, 1.0), ui.Insets.zero()))
+    let div_st  = v.style(ui.Style { corners: .Sharp, bg: .Some(col(HEX_BORDER, 1.0)) })
+    let bar_st  = v.style(ui.Style { corners: .Sharp, bg: .Some(col(HEX_ACCENT, 1.0)) })
+    let clear_b = v.style(ui.Style { corners: .Sharp, bg: .Some(ui.Color.clear()) })
+    let slot_bg = v.style(ui.Style {
+        corners: .Sharp
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(col(HEX_HOVER, 0.7))
+        pressed_bg: .Some(col(HEX_PRESSED, 0.9))
+    })
+    let mono_st = v.style(ui.Style { font: mono_font(13.0, .Center, true), color: .Some(col(HEX_TEXT, 1.0)) })
+
+    let dock_indices: Vec<u64> = []
+    for i in 0u64..s.prefs.dock_pkgs.len() {
+        if dock_indices.len() >= 4u64 { break }
+        if find_app_by_pkg(s, s.prefs.dock_pkgs[i]) is .Some(idx) {
+            dock_indices.push(idx)
+        }
+    }
+
+    v.row("dock", ui.Box { h: .Fixed(66.0), align: .Center, style: dock_st }) { mut v =>
+        if dock_indices.is_empty() {
+            let empty_st = v.style(ui.Style { font: mono_font(10.0, .Center, true), color: .Some(col(HEX_FAINT, 1.0)) })
+            v.col("dock_empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.on_click(.OpenDrawer)
+                v.text("t", "LOADING DOCK...", empty_st)
+            }
+        } else {
+            for slot in 0u64..dock_indices.len() {
+                if slot > 0u64 {
+                    v.rect("dd_${slot}", ui.Box { w: .Fixed(1.0), h: .Fixed(38.0), style: div_st })
+                }
+                let app_idx = dock_indices[slot]
+                let app = s.apps[app_idx]
+                let is_last = slot == s.last_dock_slot
+                v.col("ds_${slot}", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: slot_bg }) { mut v =>
+                    v.on_click(.LaunchApp(app_idx))
+                    v.spacer("t", .Fixed(1.0), .Fill)
+                    if app.icon.raw != 0u32 {
+                        v.image("ic", ui.Size { w: 32.0, h: 32.0 }, app.icon)
+                    } else {
+                        v.text("mg", monogram(app.label), mono_st)
+                    }
+                    v.spacer("b", .Fixed(1.0), .Fill)
+                    v.rect("ind", ui.Box { w: .Fixed(22.0), h: .Fixed(2.5), style: if is_last { bar_st } else { clear_b } })
+                }
+            }
+        }
+    }
+}
+
+/// 02 // APP DRAWER SHEET (Full-height sharp obsidian + [GRID|LIST] toggle + A-Z scrubber rail).
+priv fn draw_drawer_layer(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32, t: f32) {
+    let top_in = std.num.max<f32>(s.insets.top + 8.0, 36.0)
+    let bot_in = std.num.max<f32>(s.insets.bottom + 8.0, 20.0)
+    let slide_y = (1.0 - t) * (vh * 0.16)
+
+    let sheet_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        corners: .Sharp
+        border_w: 1.0
+        border: .Some(col(HEX_BORDER, 1.0))
+        bg: .Some(col(HEX_SUNKEN, 0.97))
+        opacity: t
+        pad: ui.Insets { left: 16.0, top: top_in + slide_y, right: 8.0, bottom: bot_in, specified: true }
+    })
+
+    let handle_st = v.style(ui.Style { corners: .Sharp, bg: .Some(col(HEX_ACCENT, 1.0)) })
+    let title_st  = v.style(ui.Style { font: mono_font(14.0, .Left, true), color: .Some(col(HEX_TEXT, 1.0)) })
+    let cnt_st    = v.style(ui.Style { font: mono_font(12.5, .Left, true), color: .Some(col(HEX_FAINT, 1.0)) })
+
+    v.col("drawer_layer", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: sheet_st }) { mut v =>
+        // Top crimson drag bar (tap to close back to Home)
+        v.row("handle_row", ui.Box { h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+            v.on_click(.CloseDrawer)
+            v.rect("bar", ui.Box { w: .Fixed(46.0), h: .Fixed(2.5), style: handle_st })
+        }
+
+        // Header: ALL APPS [N] + sharp [GRID][LIST] toggle
+        v.row("hdr", ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.text("ttl", "ALL APPS", title_st)
+            v.text("cnt", "[${s.apps.len()}]", cnt_st)
+            v.space()
+            draw_grid_list_toggle(s, mut v)
+        }
+
+        // Filter trigger bar (jumps into instant Search with keyboard open)
+        let filt_st = v.style(sharp_interactive(col(HEX_BASE, 1.0), col(HEX_BORDER, 1.0), ui.Insets.xy(12.0, 0.0)))
+        let chev_st = v.style(ui.Style { font: mono_font(13.0, .Left, true), color: .Some(col(HEX_ACCENT, 1.0)) })
+        let ph_st   = v.style(ui.Style { font: mono_font(11.5, .Left, false), color: .Some(col(HEX_FAINT, 1.0)) })
+        v.row("drawer_filter", ui.Box { h: .Fixed(40.0), align: .Center, gap: 8.0, style: filt_st }) { mut v =>
+            v.on_click(.OpenSearch)
+            v.text("c", ">", chev_st)
+            v.text("p", "_ filter apps or :cmd...", ph_st)
+        }
+
+        // Main body: Scrollable alphabetical sections + Right-edge A-Z scrubber rail
+        let rail_w: f32 = 26.0
+        let content_w = std.num.max<f32>(240.0, vw - 24.0 - rail_w - 8.0)
+        v.row("drawer_body", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+            let scroll_st = v.style(ui.Style {
+                clip_children: true
+                overscroll: .Stretch
+            })
+            v.scroll("drawer_scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: scroll_st }) { mut v =>
+                if s.prefs.drawer_list {
+                    draw_drawer_list_sections(s, mut v)
+                } else {
+                    draw_drawer_grid_sections(s, mut v, content_w)
+                }
+                v.spacer("bottom_pad", .Fixed(1.0), .Fixed(36.0))
+            }
+
+            draw_az_rail(s, mut v)
+        }
+    }
+
+    // Floating crisp crimson letter HUD when scrubbing the A-Z rail
+    if s.rail_scrubbing {
+        let hud_st = v.style(sharp_box_style(col(HEX_ACCENT, 0.96), col(HEX_TEXT, 0.35), ui.Insets.zero()))
+        let hud_txt = v.style(ui.Style { font: mono_font(26.0, .Center, true), color: .Some(col(HEX_SUNKEN, 1.0)) })
+        let wrap_st = v.style(ui.Style {
+            overlay: true
+            blocks_input: false
+            pad: ui.Insets { left: 0.0, top: vh * 0.38, right: 44.0, bottom: 0.0, specified: true }
+        })
+        v.row("rail_hud", ui.Box { w: .Fill, h: .Hug, justify: .End, style: wrap_st }) { mut v =>
+            v.col("badge", ui.Box { w: .Fixed(58.0), h: .Fixed(58.0), align: .Center, justify: .Center, style: hud_st }) { mut v =>
+                v.text("ch", letter_str(s.active_letter), hud_txt)
+            }
+        }
+    }
+}
+
+priv fn draw_grid_list_toggle(s: State, mut v: ui.View<Msg>) {
+    let wrap_st = v.style(sharp_box_style(col(HEX_BASE, 1.0), col(HEX_BORDER, 1.0), ui.Insets.zero()))
+    let on_st   = v.style(sharp_box_style(col(HEX_ACCENT_BG, 1.0), col(HEX_ACCENT, 1.0), ui.Insets.zero()))
+    let off_st  = v.style(ui.Style { corners: .Sharp, bg: .Some(ui.Color.clear()) })
+    let on_txt  = v.style(ui.Style { font: mono_font(10.0, .Center, true), color: .Some(col(HEX_ACCENT, 1.0)) })
+    let off_txt = v.style(ui.Style { font: mono_font(10.0, .Center, true), color: .Some(col(HEX_QUIET, 1.0)) })
+
+    v.row("mode_seg", ui.Box { w: .Fixed(104.0), h: .Fixed(28.0), style: wrap_st }) { mut v =>
+        v.col("grid", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: if !s.prefs.drawer_list { on_st } else { off_st } }) { mut v =>
+            v.on_click(.SetDrawerList(false))
+            v.text("l", "GRID", if !s.prefs.drawer_list { on_txt } else { off_txt })
+        }
+        v.col("list", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: if s.prefs.drawer_list { on_st } else { off_st } }) { mut v =>
+            v.on_click(.SetDrawerList(true))
+            v.text("l", "LIST", if s.prefs.drawer_list { on_txt } else { off_txt })
+        }
+    }
+}
+
+priv fn draw_drawer_grid_sections(s: State, mut v: ui.View<Msg>, content_w: f32) {
+    let cols: u64 = if s.prefs.grid_cols >= 5u8 { 5u64 } else { 4u64 }
+    let gap: f32 = 8.0
+    let tile_w = (content_w - gap * (cols.to_f32() - 1.0)) / cols.to_f32()
+
+    for si in 0u64..s.sections.len() {
+        let sec = s.sections[si]
+        let ch = letter_str(sec.letter)
+        v.col("sec_${si}", ui.Box { gap: 8.0 }) { mut v =>
+            draw_section_rule(mut v, "hdr", ch, "")
+            let cnt = sec.app_indices.len()
+            let rows = (cnt + cols - 1u64) / cols
+            for r in 0u64..rows {
+                v.row("row_${r}", ui.Box { gap }) { mut v =>
+                    for c in 0u64..cols {
+                        let pos = r * cols + c
+                        if pos < cnt {
+                            let app_idx = sec.app_indices[pos]
+                            let is_p = if s.press_app is .Some(pa) { pa == app_idx } else { false }
+                            draw_app_grid_tile(mut v, "a_${app_idx}", app_idx, s.apps[app_idx], tile_w, true, s.prefs.show_labels, is_p)
+                        } else {
+                            v.spacer("sp_${pos}", .Fixed(tile_w), .Fixed(1.0))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_drawer_list_sections(s: State, mut v: ui.View<Msg>) {
+    let row_st = v.style(sharp_interactive(col(HEX_BASE, 1.0), col(HEX_BORDER, 1.0), ui.Insets.xy(10.0, 6.0)))
+    let name_st = v.style(ui.Style { font: mono_font(12.5, .Left, false), color: .Some(col(HEX_TEXT, 1.0)) })
+    let pkg_st  = v.style(ui.Style { font: mono_font(9.0, .Left, false), color: .Some(col(HEX_FAINT, 1.0)) })
+    let opt_st  = v.style(sharp_interactive(col(HEX_RAISED, 1.0), col(HEX_BORDER, 1.0), ui.Insets.xy(7.0, 4.0)))
+    let opt_txt = v.style(ui.Style { font: mono_font(10.0, .Center, true), color: .Some(col(HEX_QUIET, 1.0)) })
+
+    for si in 0u64..s.sections.len() {
+        let sec = s.sections[si]
+        let ch = letter_str(sec.letter)
+        v.col("lsec_${si}", ui.Box { gap: 6.0 }) { mut v =>
+            draw_section_rule(mut v, "hdr", ch, "")
+            for j in 0u64..sec.app_indices.len() {
+                let app_idx = sec.app_indices[j]
+                let app = s.apps[app_idx]
+                v.row("la_${app_idx}", ui.Box { h: .Fixed(52.0), align: .Center, gap: 10.0, style: row_st }) { mut v =>
+                    v.on_click(.LaunchApp(app_idx))
+                    draw_icon_frame(mut v, "ic", app, 36.0, 26.0, true, false)
+                    v.col("meta", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.text("n", app.label, name_st)
+                        v.text("p", app.pkg, pkg_st)
+                    }
+                    v.row("act", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: opt_st }) { mut v =>
+                        v.on_click(.OpenActionSheet(app_idx))
+                        v.text("dots", "::", opt_txt)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_az_rail(s: State, mut v: ui.View<Msg>) {
+    let active_bg = v.style(ui.Style { corners: .Sharp, bg: .Some(col(HEX_ACCENT, 1.0)) })
+    let active_tx = v.style(ui.Style { font: mono_font(8.5, .Center, true), color: .Some(col(HEX_SUNKEN, 1.0)) })
+    let normal_tx = v.style(ui.Style { font: mono_font(8.0, .Center, true), color: .Some(col(HEX_FAINT, 1.0)) })
+
+    v.col("az_rail", ui.Box { w: .Fixed(24.0), h: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        v.on_drag { ev =>
+            if ev.kind is .End || ev.kind is .Cancel {
+                .Some(.EndRailScrub)
+            } else {
+                let h = std.num.max<f32>(ev.rect.h, 1.0)
+                let rel = std.num.clamp<f32>((ev.y - ev.rect.y) / h, 0.0, 0.999)
+                let idx = (rel * 26.0).to_u64()
+                let ch = (65u64 + std.num.min<u64>(idx, 25u64)).to_u8()
+                .Some(.ScrubRail(ch))
+            }
+        }
+        for i in 0u64..26u64 {
+            let ch = (65u64 + i).to_u8()
+            let is_cur = ch == s.active_letter
+            v.col("az_${i}", ui.Box {
+                w: .Fixed(18.0)
+                h: .Fixed(18.0)
+                align: .Center
+                justify: .Center
+                style: if is_cur { active_bg } else { ui.StyleId.none() }
+            }) { mut v =>
+                v.on_click(.JumpLetter(ch))
+                v.text("c", letter_str(ch), if is_cur { active_tx } else { normal_tx })
+            }
+        }
+    }
+}
+
+/// 03 // INSTANT SEARCH + TERMINAL COMMAND PROMPT LAYER
+priv fn draw_search_layer(s: State, mut v: ui.View<Msg>, vw: f32, vh: f32, t: f32) {
+    let top_in = std.num.max<f32>(s.insets.top + 10.0, 38.0)
+    let bot_in = std.num.max<f32>(s.ime_bottom, s.insets.bottom) + 12.0
+
+    let layer_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        corners: .Sharp
+        bg: .Some(col(HEX_SUNKEN, 0.98))
+        opacity: t
+        pad: ui.Insets { left: 16.0, top: top_in, right: 16.0, bottom: bot_in, specified: true }
+    })
+
+    let box_st = v.style(sharp_box_style(col(HEX_BASE, 1.0), col(HEX_ACCENT, 1.0), ui.Insets.xy(12.0, 0.0)))
+    let chev_st = v.style(ui.Style { font: mono_font(14.0, .Left, true), color: .Some(col(HEX_ACCENT, 1.0)) })
+    let hit_st  = v.style(ui.Style { font: mono_font(9.5, .Right, true), color: .Some(col(HEX_FAINT, 1.0)) })
+    let btn_st  = v.style(sharp_interactive(col(HEX_RAISED, 1.0), col(HEX_BORDER, 1.0), ui.Insets.xy(8.0, 4.0)))
+    let btn_tx  = v.style(ui.Style { font: mono_font(10.0, .Center, true), color: .Some(col(HEX_QUIET, 1.0)) })
+
+    v.col("search_layer", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: layer_st }) { mut v =>
+        // Top active terminal input box (`> cam█` + `[N HITS]` + `[ESC]`)
+        v.row("search_box", ui.Box { h: .Fixed(46.0), align: .Center, gap: 8.0, style: box_st }) { mut v =>
+            v.text("chev", ">", chev_st)
+            s.search.declare(mut v, "query_field", "Search apps", ui.Style {
+                pad: ui.Insets.xy(2.0, 10.0)
+                bg: .Some(ui.Color.clear())
+                corners: .Sharp
+            })
+            if !s.search.value.is_empty() {
+                v.text("hits", "[${s.search_hits.len()} HITS]", hit_st)
+                v.row("clr", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: btn_st }) { mut v =>
+                    v.on_click(.ClearSearch)
+                    v.text("x", "X", btn_tx)
+                }
+            } else {
+                v.row("esc", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: btn_st }) { mut v =>
+                    v.on_click(.CloseSearch)
+                    v.text("x", "ESC", btn_tx)
+                }
+            }
+        }
+
+        // Terminal command cheatsheet when query starts with ':'
+        if s.search.value.trim().starts_with(":") {
+            draw_command_help(mut v)
+        } else if s.search.value.trim().is_empty() {
+            draw_recent_strip(s, mut v, vw - 32.0)
+        } else {
+            draw_search_results(s, mut v)
+        }
+    }
+}
+
+priv fn draw_command_help(mut v: ui.View<Msg>) {
+    let card_st = v.style(sharp_box_style(col(HEX_BASE, 1.0), col(HEX_BORDER, 1.0), ui.Insets.all(14.0)))
+    let cmd_st  = v.style(ui.Style { font: mono_font(12.0, .Left, true), color: .Some(col(HEX_ACCENT, 1.0)) })
+    let desc_st = v.style(ui.Style { font: mono_font(11.0, .Left, false), color: .Some(col(HEX_QUIET, 1.0)) })
+    let rows: [(str, str); 7] = [
+        (":cfg",  "open launcher settings"),
+        (":oled", "toggle pure oled black / wallpaper"),
+        (":mono", "toggle monochrome / full-color icons"),
+        (":grid", "switch app drawer to grid"),
+        (":list", "switch app drawer to terminal list"),
+        (":ram",  "refresh live telemetry & app index"),
+        (":sys",  "open android system settings"),
+    ]
+    v.col("cmd_help", ui.Box { gap: 8.0, style: card_st }) { mut v =>
+        draw_section_rule(mut v, "ch", "TERMINAL COMMANDS", "ENTER TO RUN")
+        for i in 0u64..7u64 {
+            v.row("cr_${i}", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                v.text_box("c", rows[i].0, .Fixed(64.0), .Hug, cmd_st)
+                v.text("d", rows[i].1, desc_st)
+            }
+        }
+    }
+}
+
+priv fn draw_recent_strip(s: State, mut v: ui.View<Msg>, inner_w: f32) {
+    let gap: f32 = 10.0
+    let tile_w = (inner_w - gap * 3.0) / 4.0
+    v.col("recent_wrap", ui.Box { gap: 12.0 }) { mut v =>
+        draw_section_rule(mut v, "rh", "RECENT", "TYPE TO FILTER")
+        let recents: Vec<u64> = []
+        for i in 0u64..s.prefs.recent_pkgs.len() {
+            if recents.len() >= 4u64 { break }
+            if find_app_by_pkg(s, s.prefs.recent_pkgs[i]) is .Some(idx) {
+                recents.push(idx)
+            }
+        }
+        if !recents.is_empty() {
+            v.row("recent_row", ui.Box { gap }) { mut v =>
+                for i in 0u64..recents.len() {
+                    let app_idx = recents[i]
+                    draw_app_grid_tile(mut v, "rec_${app_idx}", app_idx, s.apps[app_idx], tile_w, true, true, false)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_search_results(s: State, mut v: ui.View<Msg>) {
+    let top_st  = v.style(sharp_interactive(col(HEX_RAISED, 1.0), col(HEX_BORDER_HI, 1.0), ui.Insets.xy(10.0, 8.0)))
+    let norm_st = v.style(sharp_interactive(col(HEX_BASE, 1.0), col(HEX_BORDER, 1.0), ui.Insets.xy(10.0, 8.0)))
+    let name_st = v.style(ui.Style { font: mono_font(13.0, .Left, false), color: .Some(col(HEX_TEXT, 1.0)) })
+    let pkg_st  = v.style(ui.Style { font: mono_font(9.2, .Left, false), color: .Some(col(HEX_FAINT, 1.0)) })
+    let tag_st  = v.style(sharp_box_style(col(HEX_ACCENT_BG, 1.0), col(HEX_ACCENT, 1.0), ui.Insets.xy(8.0, 4.0)))
+    let tag_tx  = v.style(ui.Style { font: mono_font(8.8, .Center, true), color: .Some(col(HEX_ACCENT, 1.0)) })
+    let opt_st  = v.style(sharp_interactive(col(HEX_SUNKEN, 1.0), col(HEX_BORDER, 1.0), ui.Insets.xy(7.0, 4.0)))
+    let opt_tx  = v.style(ui.Style { font: mono_font(10.0, .Center, true), color: .Some(col(HEX_QUIET, 1.0)) })
+
+    if s.search_hits.is_empty() {
+        let none_st = v.style(ui.Style { font: mono_font(11.5, .Center, true), color: .Some(col(HEX_FAINT, 1.0)) })
+        v.col("no_hits", ui.Box { h: .Fixed(80.0), align: .Center, justify: .Center }) { mut v =>
+            v.text("m", "NO MATCHING APPS // TRY :help", none_st)
+        }
+        return
+    }
+
+    let scroll_st = v.style(ui.Style { clip_children: true, overscroll: .Stretch })
+    v.scroll("search_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: scroll_st }) { mut v =>
+        for i in 0u64..s.search_hits.len() {
+            let app_idx = s.search_hits[i]
+            let app = s.apps[app_idx]
+            let is_top = i == 0u64
+            v.row("sr_${app_idx}", ui.Box { h: .Fixed(60.0), align: .Center, gap: 10.0, style: if is_top { top_st } else { norm_st } }) { mut v =>
+                v.on_click(.LaunchApp(app_idx))
+                draw_icon_frame(mut v, "ic", app, 40.0, 28.0, true, is_top)
+                v.col("meta", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("n", app.label, name_st)
+                    v.text("p", app.pkg, pkg_st)
+                }
+                if is_top {
+                    v.row("enter", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, style: tag_st }) { mut v =>
+                        v.text("e", "ENTER -> RUN", tag_tx)
+                    }
+                } else {
+                    v.row("act", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: opt_st }) { mut v =>
+                        v.on_click(.OpenActionSheet(app_idx))
+                        v.text("d", "::", opt_tx)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Sharp brutalist long-press bottom action sheet (0px corners, 2px crimson top scanline).
+priv fn draw_action_sheet(s: State, mut v: ui.View<Msg>, app_idx: u64, t: f32) {
+    let app = s.apps[app_idx]
+    let pinned_home = contains_str(s.prefs.home_pkgs, app.pkg)
+    let pinned_dock = contains_str(s.prefs.dock_pkgs, app.pkg)
+    let bot_in = std.num.max<f32>(s.insets.bottom + 14.0, 26.0)
+
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(col(0x040608u32, 0.72 * t))
+    })
+    let sheet_st = v.style(ui.Style {
+        corners: .Sharp
+        bg: .Some(col(HEX_BASE, 1.0))
+        scale: 0.96 + 0.04 * t
+        anchor_y: 1.0
+        opacity: t
+        pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: bot_in, specified: true }
+    })
+    let scan_st = v.style(ui.Style { corners: .Sharp, bg: .Some(col(HEX_ACCENT, 1.0)) })
+    let grip_st = v.style(ui.Style { corners: .Sharp, bg: .Some(col(HEX_TICK, 1.0)) })
+    let ttl_st  = v.style(ui.Style { font: mono_font(13.5, .Left, true), color: .Some(col(HEX_TEXT, 1.0)) })
+    let pkg_st  = v.style(ui.Style { font: mono_font(9.5, .Left, false), color: .Some(col(HEX_FAINT, 1.0)) })
+
+    v.col("action_overlay", ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(.CloseActionSheet)
+
+        v.col("sheet", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: sheet_st }) { mut v =>
+            v.rect("scanline", ui.Box { w: .Fill, h: .Fixed(2.0), style: scan_st })
+            v.row("grip", ui.Box { h: .Fixed(10.0), align: .Center, justify: .Center }) { mut v =>
+                v.rect("g", ui.Box { w: .Fixed(42.0), h: .Fixed(2.0), style: grip_st })
+            }
+            v.row("hdr", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                draw_icon_frame(mut v, "ic", app, 40.0, 28.0, true, false)
+                v.col("txt", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("n", app.label, ttl_st)
+                    v.text("p", "// ${app.pkg}", pkg_st)
+                }
+            }
+
+            v.col("rows", ui.Box { gap: 4.0 }) { mut v =>
+                draw_action_row(mut v, "home", if pinned_home { "[-]" } else { "[+]" }, if pinned_home { "UNPIN FROM HOME" } else { "PIN TO HOME" }, false, .PinHomeToggle(app_idx))
+                draw_action_row(mut v, "dock", if pinned_dock { "[-]" } else { "[+]" }, if pinned_dock { "REMOVE FROM DOCK" } else { "PIN TO DOCK" }, false, .PinDockToggle(app_idx))
+                draw_action_row(mut v, "info", "[i]", "APP INFO", false, .AppInfo(app_idx))
+                if !app.is_system {
+                    draw_action_row(mut v, "del", "[x]", "UNINSTALL", true, .Uninstall(app_idx))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_action_row(mut v: ui.View<Msg>, key: str, prefix: str, title: str, danger: bool, move msg: Msg) {
+    let row_st = v.style(sharp_interactive(col(HEX_RAISED, 1.0), col(HEX_BORDER, 1.0), ui.Insets.xy(14.0, 0.0)))
+    let px_st  = v.style(ui.Style { corners: .Sharp, bg: .Some(col(HEX_ACCENT, 1.0)) })
+    let pre_st = v.style(ui.Style { font: mono_font(12.0, .Left, true), color: .Some(if danger { col(HEX_ACCENT, 1.0) } else { col(HEX_QUIET, 1.0) }) })
+    let txt_st = v.style(ui.Style { font: mono_font(12.0, .Left, true), color: .Some(if danger { col(HEX_ACCENT, 1.0) } else { col(HEX_TEXT, 1.0) }) })
+    let arr_st = v.style(ui.Style { font: mono_font(11.0, .Right, true), color: .Some(col(HEX_FAINT, 1.0)) })
+
+    v.row(key, ui.Box { h: .Fixed(50.0), align: .Center, gap: 10.0, style: row_st }) { mut v =>
+        v.on_click(move msg)
+        v.rect("px", ui.Box { w: .Fixed(5.0), h: .Fixed(5.0), style: px_st })
+        v.text("pre", prefix, pre_st)
+        v.text("ttl", title, txt_st)
+        v.space()
+        v.text("arr", "->", arr_st)
+    }
+}
+
+/// Sharp brutalist Settings bottom sheet (`:cfg` or `[CFG]` button).
+priv fn draw_settings_sheet(s: State, mut v: ui.View<Msg>, t: f32) {
+    let bot_in = std.num.max<f32>(s.insets.bottom + 14.0, 26.0)
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(col(0x040608u32, 0.72 * t))
+    })
+    let sheet_st = v.style(ui.Style {
+        corners: .Sharp
+        bg: .Some(col(HEX_BASE, 1.0))
+        scale: 0.96 + 0.04 * t
+        anchor_y: 1.0
+        opacity: t
+        pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: bot_in, specified: true }
+    })
+    let scan_st = v.style(ui.Style { corners: .Sharp, bg: .Some(col(HEX_ACCENT, 1.0)) })
+    let ttl_st  = v.style(ui.Style { font: mono_font(13.0, .Left, true), color: .Some(col(HEX_TEXT, 1.0)) })
+    let cls_st  = v.style(sharp_interactive(col(HEX_RAISED, 1.0), col(HEX_BORDER, 1.0), ui.Insets.xy(10.0, 4.0)))
+    let cls_tx  = v.style(ui.Style { font: mono_font(10.0, .Center, true), color: .Some(col(HEX_QUIET, 1.0)) })
+
+    v.col("cfg_overlay", ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(.CloseSettings)
+
+        v.col("cfg_sheet", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: sheet_st }) { mut v =>
+            v.rect("scanline", ui.Box { w: .Fill, h: .Fixed(2.0), style: scan_st })
+            v.row("hdr", ui.Box { h: .Fixed(38.0), align: .Center }) { mut v =>
+                v.text("t", "BLOOD // CONFIG", ttl_st)
+                v.space()
+                v.row("done", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: cls_st }) { mut v =>
+                    v.on_click(.CloseSettings)
+                    v.text("l", "CLOSE", cls_tx)
+                }
+            }
+            draw_sharp_toggle_row(mut v, "t_oled", "OLED PURE BLACK", s.prefs.oled_mode, .ToggleOled)
+            draw_sharp_toggle_row(mut v, "t_mono", "MONOCHROME ICONS", s.prefs.mono_icons, .ToggleMono)
+            draw_sharp_toggle_row(mut v, "t_tel",  "TELEMETRY MODULE", s.prefs.show_telemetry, .ToggleTelemetry)
+            draw_sharp_toggle_row(mut v, "t_lbl",  "APP ICON LABELS", s.prefs.show_labels, .ToggleLabels)
+            draw_sharp_toggle_row(mut v, "t_cols", "5-COLUMN DENSE GRID", s.prefs.grid_cols >= 5u8, .ToggleGridCols)
+            draw_action_row(mut v, "t_ref", "[~]", "RE-SYNC APPS & RAM", false, .RefreshAll)
+        }
+    }
+}
+
+/// State reducer for all launcher messages.
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .OpenDrawer => {
+            s.mode = .Drawer
+            s.settings_open = false
+            s.action_sheet_app = .None
+            s.cmd_feedback = ""
+        }
+        .CloseDrawer => {
+            s.mode = .Home
+            s.rail_scrubbing = false
+        }
+        .OpenSearch => {
+            s.mode = .Search
+            s.settings_open = false
+            s.action_sheet_app = .None
+            s.cmd_feedback = ""
+            rebuild_search(mut s)
+            cmds.focus(search_field_id())
+        }
+        .CloseSearch => {
+            s.mode = .Home
+            s.search.set("", 0u64, 0u64)
+            s.search_hits.clear()
+            cmds.focus(ui.Id.none())
+        }
+        .LaunchApp(idx) => {
+            if idx < s.apps.len() {
+                let pkg = s.apps[idx].pkg.clone()
+                let act = s.apps[idx].activity.clone()
+                for di in 0u64..s.prefs.dock_pkgs.len() {
+                    if s.prefs.dock_pkgs[di] == pkg {
+                        s.last_dock_slot = di
+                        break
+                    }
+                }
+                push_recent(mut s, pkg.clone())
+                save_prefs_action(mut s)
+                s.pending_actions.push(.Haptic { kind: 2u8 })
+                s.pending_actions.push(.Launch { pkg: move pkg, activity: move act })
+                s.mode = .Home
+                s.action_sheet_app = .None
+                s.search.set("", 0u64, 0u64)
+                s.search_hits.clear()
+                cmds.focus(ui.Id.none())
+            }
+        }
+        .OpenActionSheet(idx) => {
+            if idx < s.apps.len() {
+                s.action_sheet_app = .Some(idx)
+                s.pending_actions.push(.Haptic { kind: 1u8 })
+                cmds.focus(ui.Id.none())
+            }
+        }
+        .CloseActionSheet => {
+            s.action_sheet_app = .None
+        }
+        .PinHomeToggle(idx) => {
+            if idx < s.apps.len() {
+                let pkg = s.apps[idx].pkg.clone()
+                if !remove_str(mut s.prefs.home_pkgs, pkg) {
+                    let cap: u64 = (s.prefs.grid_cols.to_u64()) * 2u64
+                    if s.prefs.home_pkgs.len() >= cap {
+                        s.prefs.home_pkgs.truncate(cap - 1u64)
+                    }
+                    s.prefs.home_pkgs.push(move pkg)
+                }
+                save_prefs_action(mut s)
+                s.pending_actions.push(.Haptic { kind: 0u8 })
+            }
+            s.action_sheet_app = .None
+        }
+        .PinDockToggle(idx) => {
+            if idx < s.apps.len() {
+                let pkg = s.apps[idx].pkg.clone()
+                if !remove_str(mut s.prefs.dock_pkgs, pkg) {
+                    if s.prefs.dock_pkgs.len() >= 4u64 {
+                        s.prefs.dock_pkgs.truncate(3u64)
+                    }
+                    s.prefs.dock_pkgs.push(move pkg)
+                }
+                save_prefs_action(mut s)
+                s.pending_actions.push(.Haptic { kind: 0u8 })
+            }
+            s.action_sheet_app = .None
+        }
+        .AppInfo(idx) => {
+            if idx < s.apps.len() {
+                s.pending_actions.push(.AppInfo { pkg: s.apps[idx].pkg.clone() })
+            }
+            s.action_sheet_app = .None
+        }
+        .Uninstall(idx) => {
+            if idx < s.apps.len() {
+                s.pending_actions.push(.Uninstall { pkg: s.apps[idx].pkg.clone() })
+            }
+            s.action_sheet_app = .None
+        }
+        .SetDrawerList(is_list) => {
+            if s.prefs.drawer_list != is_list {
+                s.prefs.drawer_list = is_list
+                rebuild_sections(mut s)
+                save_prefs_action(mut s)
+                s.pending_actions.push(.Haptic { kind: 0u8 })
+            }
+        }
+        .ToggleSettings => {
+            s.settings_open = !s.settings_open
+            s.action_sheet_app = .None
+            cmds.focus(ui.Id.none())
+        }
+        .CloseSettings => {
+            s.settings_open = false
+        }
+        .ToggleOled => {
+            s.prefs.oled_mode = !s.prefs.oled_mode
+            save_prefs_action(mut s)
+            s.pending_actions.push(.Haptic { kind: 0u8 })
+        }
+        .ToggleMono => {
+            s.prefs.mono_icons = !s.prefs.mono_icons
+            s.pending_actions.push(.SetMono { mono: s.prefs.mono_icons })
+            save_prefs_action(mut s)
+            s.pending_actions.push(.Haptic { kind: 0u8 })
+        }
+        .ToggleTelemetry => {
+            s.prefs.show_telemetry = !s.prefs.show_telemetry
+            save_prefs_action(mut s)
+            s.pending_actions.push(.Haptic { kind: 0u8 })
+        }
+        .ToggleLabels => {
+            s.prefs.show_labels = !s.prefs.show_labels
+            rebuild_sections(mut s)
+            save_prefs_action(mut s)
+            s.pending_actions.push(.Haptic { kind: 0u8 })
+        }
+        .ToggleGridCols => {
+            s.prefs.grid_cols = if s.prefs.grid_cols >= 5u8 { 4u8 } else { 5u8 }
+            rebuild_sections(mut s)
+            save_prefs_action(mut s)
+            s.pending_actions.push(.Haptic { kind: 0u8 })
+        }
+        .RefreshAll => {
+            s.pending_actions.push(.Refresh)
+            s.pending_actions.push(.Haptic { kind: 0u8 })
+            s.settings_open = false
+            s.cmd_feedback = "SYNC // OK"
+        }
+        .ClearSearch => {
+            s.search.set("", 0u64, 0u64)
+            s.search_hits.clear()
+            cmds.focus(search_field_id())
+        }
+        .SubmitSearch => {
+            if !run_terminal_command(mut s) {
+                if !s.search_hits.is_empty() {
+                    let top = s.search_hits[0u64]
+                    cmds.send(.LaunchApp(top))
+                }
+            } else {
+                cmds.focus(ui.Id.none())
+            }
+        }
+        .JumpLetter(ch) => {
+            if section_y_for_letter(s, ch) is .Some((actual, y)) {
+                if s.active_letter != actual {
+                    s.pending_actions.push(.Haptic { kind: 0u8 })
+                }
+                s.active_letter = actual
+                s.pending_scroll_y = .Some(y)
+            }
+        }
+        .ScrubRail(ch) => {
+            s.rail_scrubbing = true
+            if section_y_for_letter(s, ch) is .Some((actual, y)) {
+                if s.active_letter != actual {
+                    s.pending_actions.push(.Haptic { kind: 0u8 })
+                }
+                s.active_letter = actual
+                s.pending_scroll_y = .Some(y)
+            }
+        }
+        .EndRailScrub => {
+            s.rail_scrubbing = false
+        }
+        .ExpandShade => {
+            s.pending_actions.push(.ExpandShade)
+        }
+        .GoHome => {
+            s.mode = .Home
+            s.action_sheet_app = .None
+            s.settings_open = false
+            s.rail_scrubbing = false
+            s.cmd_feedback = ""
+            cmds.focus(ui.Id.none())
+        }
+        .Noop => {}
+    }
+    move cmds
+}
+
+impl ui.App<Msg> for State {
+    fn draw(s: State, mut v: ui.View<Msg>) {
+        draw(s, mut v)
+    }
+
+    fn on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        let cur = std.mem.replace(mut cmds, ui.Cmds.new<Msg>())
+        let next = on(mut s, move msg, move cur)
+        cmds = move next
+    }
+}
+
+/// Resolve an active `Ephemera.press` node id back to its app index for long-press detection.
+pub fn find_pressed_app(s: State, pressed: ui.Id) -> Option<u64> {
+    if pressed.is_none() { return .None }
+    let root = ui.key("root")
+
+    if s.mode is .Home {
+        let home = root.child("home")
+        let dock = home.child("dock")
+        let slot: u64 = 0u64
+        for i in 0u64..s.prefs.dock_pkgs.len() {
+            if slot >= 4u64 { break }
+            if find_app_by_pkg(s, s.prefs.dock_pkgs[i]) is .Some(idx) {
+                if dock.child("ds_${slot}") == pressed { return .Some(idx) }
+                slot += 1u64
+            }
+        }
+        let cols: u64 = if s.prefs.grid_cols >= 5u8 { 5u64 } else { 4u64 }
+        let grid = home.child("pinned_grid")
+        let pinned: Vec<u64> = []
+        for i in 0u64..s.prefs.home_pkgs.len() {
+            if pinned.len() >= cols * 2u64 { break }
+            if find_app_by_pkg(s, s.prefs.home_pkgs[i]) is .Some(idx) {
+                pinned.push(idx)
+            }
+        }
+        for pos in 0u64..pinned.len() {
+            let r = pos / cols
+            let idx = pinned[pos]
+            if grid.child("pr_${r}").child("p_${idx}") == pressed { return .Some(idx) }
+        }
+        return .None
+    }
+
+    if s.mode is .Drawer {
+        let scroll = drawer_scroll_id()
+        let cols: u64 = if s.prefs.grid_cols >= 5u8 { 5u64 } else { 4u64 }
+        for si in 0u64..s.sections.len() {
+            let sec = s.sections[si]
+            if s.prefs.drawer_list {
+                let lsec = scroll.child("lsec_${si}")
+                for j in 0u64..sec.app_indices.len() {
+                    let idx = sec.app_indices[j]
+                    if lsec.child("la_${idx}") == pressed { return .Some(idx) }
+                }
+            } else {
+                let gsec = scroll.child("sec_${si}")
+                for pos in 0u64..sec.app_indices.len() {
+                    let r = pos / cols
+                    let idx = sec.app_indices[pos]
+                    if gsec.child("row_${r}").child("a_${idx}") == pressed { return .Some(idx) }
+                }
+            }
+        }
+        return .None
+    }
+
+    if s.mode is .Search {
+        let scroll = root.child("search_layer").child("search_scroll")
+        for i in 0u64..s.search_hits.len() {
+            let idx = s.search_hits[i]
+            if scroll.child("sr_${idx}") == pressed { return .Some(idx) }
+        }
+    }
+    .None
+}

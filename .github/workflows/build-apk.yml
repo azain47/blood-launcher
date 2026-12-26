@@ -1,0 +1,110 @@
+name: Build Blood Launcher APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.23
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.23
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Check Android SDK and NDK
+        id: android
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK" ] && [ -d "$SDK/ndk" ]; then
+            NDK="$SDK/ndk/$(ls -1 "$SDK/ndk" | sort -V | tail -n 1)"
+          fi
+          BT="$SDK/build-tools/$(ls -1 "$SDK/build-tools" | sort -V | tail -n 1)"
+          PLAT="$SDK/platforms/$(ls -1 "$SDK/platforms" | grep -E '^android-[0-9]+$' | sort -V | tail -n 1)"
+          echo "SDK=$SDK"
+          echo "NDK=$NDK"
+          echo "BT=$BT"
+          echo "PLAT=$PLAT"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "BUILD_TOOLS=$BT" >> "$GITHUB_ENV"
+          echo "ANDROID_JAR=$PLAT/android.jar" >> "$GITHUB_ENV"
+          ls -la "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" "$BT/aapt2" "$BT/d8" "$BT/apksigner" "$PLAT/android.jar"
+
+      - name: Blood check and unit tests
+        run: |
+          blood check
+          blood test launcher_core
+
+      - name: Build Android arm64 native cdylib
+        run: |
+          mkdir -p build/apk/lib/arm64-v8a
+          blood build blood_launcher.main --emit cdylib --target android-arm64 -o build/apk/lib/arm64-v8a/libbloodlauncher.so
+          ls -lh build/apk/lib/arm64-v8a/libbloodlauncher.so
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D --defined-only build/apk/lib/arm64-v8a/libbloodlauncher.so | grep -E 'JNI_OnLoad|blood_android_open|blood_android_event|blood_launcher_cmd'
+
+      - name: Compile Android resources, Java, DEX, and sign APK
+        run: |
+          set -euo pipefail
+          mkdir -p build/res build/gen build/classes build/dex
+
+          "$BUILD_TOOLS/aapt2" compile --dir app/res -o build/res/compiled.zip
+          "$BUILD_TOOLS/aapt2" link \
+            -I "$ANDROID_JAR" \
+            --manifest app/AndroidManifest.xml \
+            --java build/gen \
+            --auto-add-overlay \
+            -o build/unaligned.apk \
+            build/res/compiled.zip
+
+          find app/src build/gen -name '*.java' > build/java_sources.txt
+          javac -source 11 -target 11 -classpath "$ANDROID_JAR" -d build/classes @build/java_sources.txt
+
+          find build/classes -name '*.class' > build/class_files.txt
+          "$BUILD_TOOLS/d8" \
+            --min-api 28 \
+            --lib "$ANDROID_JAR" \
+            --output build/dex \
+            $(cat build/class_files.txt)
+
+          cp build/dex/classes.dex build/apk/classes.dex
+          (cd build/apk && zip -q -r ../unaligned.apk classes.dex && zip -q -0 -r ../unaligned.apk lib)
+
+          ("$BUILD_TOOLS/zipalign" -f -P 16 4 build/unaligned.apk build/aligned.apk \
+            || "$BUILD_TOOLS/zipalign" -f -p 4 build/unaligned.apk build/aligned.apk)
+
+          keytool -genkeypair -v \
+            -keystore build/debug.keystore \
+            -storepass android -keypass android \
+            -alias bloodlauncher \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=BloodLauncher,OU=Dev,O=Azain,L=BLR,ST=KA,C=IN"
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks build/debug.keystore \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --ks-key-alias bloodlauncher \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out build/blood-launcher.apk \
+            build/aligned.apk
+
+          "$BUILD_TOOLS/apksigner" verify --print-certs build/blood-launcher.apk
+          ls -lh build/blood-launcher.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-launcher-apk
+          path: build/blood-launcher.apk
+          if-no-files-found: error

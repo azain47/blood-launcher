@@ -1,0 +1,255 @@
+/// Reusable sharp brutalist canvas & UI widgets: 5x7 dot-matrix clock,
+/// corner L-brackets, segmented battery/RAM telemetry, OLED drafting grid, app tiles.
+namespace launcher_core
+
+/// 5-bit row bitmasks for each 5x7 dot-matrix digit (0..9), MSB = leftmost column.
+priv fn digit_row_bits(d: u8, row: u64) -> u8 {
+    match d {
+        0u8 => match row { 0u64 => 14u8, 1u64 => 17u8, 2u64 => 19u8, 3u64 => 21u8, 4u64 => 25u8, 5u64 => 17u8, _ => 14u8 }
+        1u8 => match row { 0u64 => 4u8,  1u64 => 12u8, 2u64 => 4u8,  3u64 => 4u8,  4u64 => 4u8,  5u64 => 4u8,  _ => 14u8 }
+        2u8 => match row { 0u64 => 14u8, 1u64 => 17u8, 2u64 => 1u8,  3u64 => 6u8,  4u64 => 8u8,  5u64 => 16u8, _ => 31u8 }
+        3u8 => match row { 0u64 => 30u8, 1u64 => 1u8,  2u64 => 1u8,  3u64 => 14u8, 4u64 => 1u8,  5u64 => 1u8,  _ => 30u8 }
+        4u8 => match row { 0u64 => 2u8,  1u64 => 6u8,  2u64 => 10u8, 3u64 => 18u8, 4u64 => 31u8, 5u64 => 2u8,  _ => 2u8 }
+        5u8 => match row { 0u64 => 31u8, 1u64 => 16u8, 2u64 => 30u8, 3u64 => 1u8,  4u64 => 1u8,  5u64 => 17u8, _ => 14u8 }
+        6u8 => match row { 0u64 => 14u8, 1u64 => 16u8, 2u64 => 30u8, 3u64 => 17u8, 4u64 => 17u8, 5u64 => 17u8, _ => 14u8 }
+        7u8 => match row { 0u64 => 31u8, 1u64 => 1u8,  2u64 => 2u8,  3u64 => 4u8,  4u64 => 8u8,  5u64 => 8u8,  _ => 8u8 }
+        8u8 => match row { 0u64 => 14u8, 1u64 => 17u8, 2u64 => 17u8, 3u64 => 14u8, 4u64 => 17u8, 5u64 => 17u8, _ => 14u8 }
+        _   => match row { 0u64 => 14u8, 1u64 => 17u8, 2u64 => 17u8, 3u64 => 15u8, 4u64 => 1u8,  5u64 => 2u8,  _ => 12u8 }
+    }
+}
+
+priv fn paint_square_pixel(mut c: ui.canvas.Ctx, x: f32, y: f32, sz: f32, ink: ui.Color) {
+    let cy = y + sz * 0.5
+    c.line(
+        ui.canvas.Pt { x, y: cy },
+        ui.canvas.Pt { x: x + sz, y: cy },
+        ui.canvas.StrokeStyle { width: sz, ink, caps: 0u32 },
+    )
+}
+
+priv fn paint_dot_digit(mut c: ui.canvas.Ctx, d: u8, ox: f32, oy: f32, pitch: f32, dot: f32, lit: ui.Color, dim: ui.Color) {
+    for row in 0u64..7u64 {
+        let bits = digit_row_bits(d, row)
+        for col_i in 0u64..5u64 {
+            let mask = 16u8 >> col_i.to_u8()
+            let px = ox + col_i.to_f32() * pitch
+            let py = oy + row.to_f32() * pitch
+            if (bits & mask) != 0u8 {
+                paint_square_pixel(mut c, px, py, dot, lit)
+            } else {
+                paint_square_pixel(mut c, px + 0.6, py + 0.6, dot - 1.2, dim)
+            }
+        }
+    }
+}
+
+/// Draw crisp 5x7 square-pixel Nothing/Blood dot-matrix clock ("HH:MM") via static Vulkan strokes.
+pub fn draw_dot_clock<Msg>(mut v: ui.View<Msg>, hour: u8, minute: u8) {
+    let h0 = hour / 10u8
+    let h1 = hour % 10u8
+    let m0 = minute / 10u8
+    let m1 = minute % 10u8
+    let lit = col(HEX_TEXT, 1.0)
+    let dim = col(HEX_UNLIT_DOT, 0.9)
+    let red = col(HEX_ACCENT, 1.0)
+    let pitch: f32 = 5.4
+    let dot: f32 = 3.6
+    let digit_w = 5.0 * pitch
+    let gap: f32 = 6.5
+    let colon_w: f32 = 8.0
+    let total_w = digit_w * 4.0 + gap * 4.0 + colon_w
+    let total_h = 7.0 * pitch
+
+    v.canvas_static("dot_clock", ui.Size { w: total_w, h: total_h }) { mut c =>
+        let x0: f32 = 0.0
+        paint_dot_digit(mut c, h0, x0, 0.0, pitch, dot, lit, dim)
+        let x1 = x0 + digit_w + gap
+        paint_dot_digit(mut c, h1, x1, 0.0, pitch, dot, lit, dim)
+        let xc = x1 + digit_w + gap + 2.0
+        paint_square_pixel(mut c, xc, 1.5 * pitch, dot, red)
+        paint_square_pixel(mut c, xc, 4.5 * pitch, dot, red)
+        let x2 = xc + colon_w + gap - 2.0
+        paint_dot_digit(mut c, m0, x2, 0.0, pitch, dot, lit, dim)
+        let x3 = x2 + digit_w + gap
+        paint_dot_digit(mut c, m1, x3, 0.0, pitch, dot, lit, dim)
+    }
+}
+
+/// Subtle architectural coordinate grid painted behind OLED pure-black mode.
+pub fn draw_oled_grid<Msg>(mut v: ui.View<Msg>, w: f32, h: f32) {
+    let line_col = col(HEX_GRID_LINE, 1.0)
+    let diag_col = col(0x1B212Au32, 1.0)
+    v.canvas_static("oled_grid", ui.Size { w, h }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.0, ink: line_col, caps: 0u32 }
+        let x: f32 = 36.0
+        let count: u64 = 0u64
+        while x < w && count < 20u64 {
+            c.line(ui.canvas.Pt { x, y: 0.0 }, ui.canvas.Pt { x, y: h }, st)
+            x += 36.0
+            count += 1u64
+        }
+        let y: f32 = 48.0
+        count = 0u64
+        while y < h && count < 32u64 {
+            c.line(ui.canvas.Pt { x: 0.0, y }, ui.canvas.Pt { x: w, y }, st)
+            y += 40.0
+            count += 1u64
+        }
+        let diag = ui.canvas.StrokeStyle { width: 1.0, ink: diag_col, caps: 0u32 }
+        c.line(ui.canvas.Pt { x: 0.0, y: h * 0.24 }, ui.canvas.Pt { x: w, y: h * 0.56 }, diag)
+        c.line(ui.canvas.Pt { x: w * 0.14, y: h * 0.54 }, ui.canvas.Pt { x: w, y: h * 0.20 }, diag)
+    }
+}
+
+/// 10-block crisp sharp segmented battery gauge.
+pub fn draw_battery_bar<Msg>(mut v: ui.View<Msg>, pct: u8) {
+    let filled: u64 = ((pct.to_u64() + 5u64) / 10u64)
+    let red_st = v.style(ui.Style { corners: .Sharp, bg: .Some(col(HEX_ACCENT, 1.0)) })
+    let dim_st = v.style(ui.Style { corners: .Sharp, bg: .Some(col(0x262C34u32, 1.0)) })
+    v.row("bat_bar", ui.Box { h: .Fixed(7.0), gap: 3.0 }) { mut v =>
+        for i in 0u64..10u64 {
+            let st = if i < filled { red_st } else { dim_st }
+            v.rect("b${i}", ui.Box { w: .Fill, h: .Fill, style: st })
+        }
+    }
+}
+
+/// Thin sharp RAM free proportion bar.
+pub fn draw_ram_bar<Msg>(mut v: ui.View<Msg>, avail_mb: u32, total_mb: u32) {
+    let frac: f32 = if total_mb > 0u32 {
+        std.num.clamp<f32>(avail_mb.to_f32() / total_mb.to_f32(), 0.05, 1.0)
+    } else {
+        0.45
+    }
+    let track_st = v.style(ui.Style { corners: .Sharp, bg: .Some(col(0x222830u32, 1.0)) })
+    let fill_st = v.style(ui.Style { corners: .Sharp, bg: .Some(col(HEX_TEXT, 0.92)) })
+    let fill_w = 112.0 * frac
+    v.row("ram_bar", ui.Box { w: .Fixed(112.0), h: .Fixed(2.5), style: track_st }) { mut v =>
+        v.rect("fill", ui.Box { w: .Fixed(fill_w), h: .Fill, style: fill_st })
+        v.spring_size()
+    }
+}
+
+/// Sharp 0px section divider: `// TITLE` in crimson + 1px horizontal hairline rule.
+pub fn draw_section_rule<Msg>(mut v: ui.View<Msg>, key: str, title: str, right_hint: str) {
+    let title_st = v.style(ui.Style {
+        font: mono_font(10.0, .Left, true)
+        color: .Some(col(HEX_ACCENT, 1.0))
+    })
+    let line_st = v.style(ui.Style { corners: .Sharp, bg: .Some(col(HEX_BORDER, 1.0)) })
+    let hint_st = v.style(ui.Style {
+        font: mono_font(9.5, .Right, true)
+        color: .Some(col(HEX_FAINT, 1.0))
+    })
+    v.row(key, ui.Box { h: .Fixed(22.0), align: .Center, gap: 8.0 }) { mut v =>
+        v.text("lbl", "// ${title}", title_st)
+        v.rect("rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
+        if !right_hint.is_empty() {
+            v.text("hint", right_hint, hint_st)
+        }
+    }
+}
+
+/// One crisp 0px square app icon box with uploaded real icon (or monospace monogram fallback).
+pub fn draw_icon_frame<Msg>(mut v: ui.View<Msg>, key: str, app: AppEntry, box_sz: f32, icon_sz: f32, oled: bool, active: bool) {
+    let border = if active { col(HEX_ACCENT, 1.0) } else { col(HEX_BORDER, 1.0) }
+    let frame_st = v.style(sharp_interactive(tile_bg(oled), border, ui.Insets.zero()))
+    let mono_st = v.style(ui.Style {
+        font: mono_font(12.0, .Center, true)
+        color: .Some(col(HEX_TEXT, 0.92))
+    })
+    v.stack(key, ui.Box { w: .Fixed(box_sz), h: .Fixed(box_sz), style: frame_st }) { mut v =>
+        if app.icon.raw != 0u32 {
+            let pad = (box_sz - icon_sz) * 0.5
+            let pad_st = v.style(ui.Style { pad: ui.Insets.all(pad) })
+            v.col("ic_wrap", ui.Box { w: .Fill, h: .Fill, style: pad_st }) { mut v =>
+                v.image("ic", ui.Size { w: icon_sz, h: icon_sz }, app.icon)
+            }
+        } else {
+            v.col("fb", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.text("mg", monogram(app.label), mono_st)
+            }
+        }
+    }
+}
+
+/// Crisp sharp 0px app grid cell (square icon frame + optional monospace label + launch click).
+pub fn draw_app_grid_tile(
+    mut v: ui.View<Msg>,
+    key: str,
+    app_idx: u64,
+    app: AppEntry,
+    tile_w: f32,
+    oled: bool,
+    show_label: bool,
+    is_pressed: bool,
+) {
+    let icon_sz = std.num.max<f32>(28.0, tile_w - 22.0)
+    let tile_st = v.style(ui.Style {
+        scale: if is_pressed { 0.93 } else { 1.0 }
+        animate: true
+        transition: .Curve(ui.motion.SNAP.enter)
+    })
+    let lbl_st = v.style(ui.Style {
+        font: mono_font(9.5, .Center, false)
+        color: .Some(col(HEX_QUIET, 1.0))
+    })
+    let short_lbl = truncate_label(app.label, 10u64)
+
+    v.col(key, ui.Box { w: .Fixed(tile_w), h: .Hug, gap: 5.0, align: .Center, style: tile_st }) { mut v =>
+        v.on_click(.LaunchApp(app_idx))
+        draw_icon_frame(mut v, "frame", app, tile_w, icon_sz, oled, is_pressed)
+        if show_label {
+            v.text_box("name", short_lbl, .Fill, .Fixed(14.0), lbl_st)
+        }
+    }
+}
+
+/// Truncate an app label cleanly at UTF-8 char boundary for compact sharp grid cells.
+pub fn truncate_label(label: str, max_chars: u64) -> str {
+    let count: u64 = 0u64
+    let byte_end: u64 = 0u64
+    let i: u64 = 0u64
+    while i < label.len() {
+        let dec = std.text.decode_char(label, i)
+        if dec.len == 0u64 { break }
+        if count >= max_chars {
+            let cut = label[0u64..byte_end]
+            return "${cut}…"
+        }
+        count += 1u64
+        i += dec.len
+        byte_end = i
+    }
+    label.clone()
+}
+
+/// Sharp 0px toggle button used in Settings sheet & segmented controls.
+pub fn draw_sharp_toggle_row(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let row_st = v.style(sharp_interactive(col(HEX_RAISED, 1.0), col(HEX_BORDER, 1.0), ui.Insets.xy(14.0, 13.0)))
+    let lbl_st = v.style(ui.Style {
+        font: mono_font(12.0, .Left, true)
+        color: .Some(col(HEX_TEXT, 1.0))
+    })
+    let badge_bg = if on { col(HEX_ACCENT_BG, 1.0) } else { col(HEX_SUNKEN, 1.0) }
+    let badge_bd = if on { col(HEX_ACCENT, 1.0) } else { col(HEX_BORDER, 1.0) }
+    let badge_fg = if on { col(HEX_ACCENT, 1.0) } else { col(HEX_FAINT, 1.0) }
+    let badge_st = v.style(sharp_box_style(badge_bg, badge_bd, ui.Insets.xy(10.0, 4.0)))
+    let val_st = v.style(ui.Style {
+        font: mono_font(10.5, .Center, true)
+        color: .Some(badge_fg)
+    })
+    let dot_st = v.style(ui.Style {
+        corners: .Sharp
+        bg: .Some(if on { col(HEX_ACCENT, 1.0) } else { col(HEX_FAINT, 0.6) })
+    })
+    v.row(key, ui.Box { h: .Fixed(48.0), align: .Center, gap: 10.0, style: row_st }) { mut v =>
+        v.on_click(move msg)
+        v.rect("px", ui.Box { w: .Fixed(5.0), h: .Fixed(5.0), style: dot_st })
+        v.text("lbl", label, lbl_st)
+        v.space()
+        v.row("tag", ui.Box { w: .Fixed(52.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: badge_st }) { mut v =>
+            v.text("v", if on { "ON" } else { "OFF" }, val_st)
+        }
+    }
+}

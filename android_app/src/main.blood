@@ -1,0 +1,355 @@
+/// Android BloodView cdylib entrypoints wiring Blood Vulkan 1.1 UI to LauncherActivity.
+namespace blood_launcher
+
+priv extern service LauncherNative {
+    fn register_jni(vm: u64) -> i32 = "blood_launcher_register_jni"
+    fn cmd(code: u32, payload: [u8]) -> i32 = "blood_launcher_cmd"
+}
+
+priv struct Session {
+    surface: ui.android.Surface<launcher_core.Msg>
+    state: launcher_core.State
+    reader_on: bool = false
+    reader_buf: Vec<u8> = []
+    editor_overlaid: bool = false
+}
+
+priv const LONG_PRESS_NS: u64 = 380_000_000u64
+priv const EV_TICK: u32   = 1u32
+priv const EV_RESIZE: u32 = 2u32
+priv const EV_MOVE: u32   = 3u32
+priv const EV_DOWN: u32   = 4u32
+priv const EV_UP: u32     = 5u32
+priv const EV_SCROLL: u32 = 6u32
+
+priv fn flush_actions(mut s: launcher_core.State) needs { LauncherNative } {
+    let actions = std.mem.take(mut s.pending_actions)
+    for i in 0u64..actions.len() {
+        match actions[i] {
+            .Launch { pkg, activity } => {
+                let msg = "${pkg}\n${activity}"
+                let bytes = std.bytes.of_str(msg)
+                let _ = LauncherNative.cmd(launcher_core.CMD_LAUNCH, bytes.view_of())
+            }
+            .AppInfo { pkg } => {
+                let bytes = std.bytes.of_str(pkg)
+                let _ = LauncherNative.cmd(launcher_core.CMD_APP_INFO, bytes.view_of())
+            }
+            .Uninstall { pkg } => {
+                let bytes = std.bytes.of_str(pkg)
+                let _ = LauncherNative.cmd(launcher_core.CMD_UNINSTALL, bytes.view_of())
+            }
+            .SavePrefs { data } => {
+                let bytes = std.bytes.of_str(data)
+                let _ = LauncherNative.cmd(launcher_core.CMD_SAVE_PREFS, bytes.view_of())
+            }
+            .Haptic { kind } => {
+                let b: [u8; 1] = [kind]
+                let _ = LauncherNative.cmd(launcher_core.CMD_HAPTIC, b)
+            }
+            .ExpandShade => {
+                let empty: [u8; 0] = []
+                let _ = LauncherNative.cmd(launcher_core.CMD_EXPAND_SHADE, empty)
+            }
+            .Refresh => {
+                let empty: [u8; 0] = []
+                let _ = LauncherNative.cmd(launcher_core.CMD_REFRESH, empty)
+            }
+            .SetMono { mono } => {
+                let b: [u8; 1] = [if mono { 1u8 } else { 0u8 }]
+                let _ = LauncherNative.cmd(launcher_core.CMD_SET_MONO, b)
+            }
+            .OpenSettings => {
+                let empty: [u8; 0] = []
+                let _ = LauncherNative.cmd(launcher_core.CMD_OPEN_SETTINGS, empty)
+            }
+        }
+    }
+}
+
+priv fn apply_pending_scroll(mut sess: Session, now_ns: u64) {
+    if sess.state.pending_scroll_y is .Some(target_y) {
+        sess.state.pending_scroll_y = .None
+        let sid = launcher_core.drawer_scroll_id()
+        let cur = sess.surface.inner.window.scroll_of(sid)
+        let _ = sess.surface.inner.window.eph.pan(
+            sid,
+            target_y - cur,
+            24000.0,
+            sess.state.vp_h,
+            now_ns,
+            .Some(ui.motion.SNAP.enter),
+        )
+        sess.surface.inner.window.invalidate()
+    }
+}
+
+priv fn handle_event(
+    mut sess: Session,
+    handle: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    now_ns: u64,
+    reduce_motion: bool,
+    text: [u8],
+) -> u32 needs { ui.WindowHost, LauncherNative } {
+    sess.state.now_ns = now_ns
+    sess.surface.inner.window.prefer(if reduce_motion { .Reduced } else { .Full })
+
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
+
+    // 1. Display insets & animated IME height
+    if kind == ui.android.EV_EDGES {
+        if ui.android.Edges.decode(text) is .Some(edges) {
+            sess.state.insets = edges.combined()
+            let _ = sess.surface.set_insets(sess.state.insets)
+            sess.surface.inner.window.invalidate()
+        }
+    } else if kind == ui.android.EV_IME {
+        sess.state.ime_bottom = std.num.max<f32>(0.0, a.to_f32() / 16.0)
+        sess.surface.inner.window.invalidate()
+    } else if kind == ui.android.EV_ACCESS {
+        sess.reader_on = sess.surface.reader_enabled(ev)
+        if !sess.reader_on { sess.reader_buf.clear() }
+    } else if kind == ui.android.EV_EXTERNAL {
+        // Live RGBA8 app icon upload directly into Vulkan image store
+        if a == launcher_core.EV_APP_ICON {
+            if launcher_core.parse_icon_header(text) is .Some(hdr) {
+                let idx = hdr.app_index.to_u64()
+                if idx < sess.state.apps.len() {
+                    let prev_id = sess.state.apps[idx].icon.raw.to_u64()
+                    let rgba = text[8u64..text.len()]
+                    let new_id = ui.WindowHost.image(handle, prev_id, rgba, hdr.width.to_u64(), hdr.height.to_u64())
+                    if new_id != 0u64 {
+                        sess.state.apps[idx].icon = ui.ImageId { raw: new_id.to_u32() }
+                        sess.state.icon_upload_rev += 1u64
+                        sess.surface.inner.window.invalidate()
+                    }
+                }
+            }
+        } else if launcher_core.apply_external_event(mut sess.state, a, text) {
+            if a == launcher_core.EV_HOME_PRESSED {
+                sess.surface.inner.window.input(mut sess.state, .Focus { id: ui.Id.none() })
+            }
+            sess.surface.inner.window.invalidate()
+        }
+    } else if kind == ui.android.EV_EDIT || kind == ui.android.EV_EDITOR_HEIGHT {
+        let fid = launcher_core.search_field_id()
+        if sess.state.search.receive(fid, ev, text) {
+            launcher_core.rebuild_search(mut sess.state)
+            sess.surface.inner.window.invalidate()
+        }
+    } else if kind == ui.android.EV_SUBMIT {
+        let cmds = ui.Cmds.new<launcher_core.Msg>()
+        let _ = launcher_core.on(mut sess.state, .SubmitSearch, move cmds)
+        if sess.state.mode is .Home {
+            sess.surface.inner.window.input(mut sess.state, .Focus { id: ui.Id.none() })
+        }
+        sess.surface.inner.window.invalidate()
+    } else if kind == EV_RESIZE {
+        let w_dp = a.to_f32() / 16.0
+        let h_dp = b.to_f32() / 16.0
+        if w_dp > 1.0 && h_dp > 1.0 {
+            sess.state.vp_w = w_dp
+            sess.state.vp_h = h_dp
+            launcher_core.rebuild_sections(mut sess.state)
+        }
+        ui.android.route(mut sess.surface.inner.window, mut sess.state, ev)
+    } else if kind == EV_TICK {
+        // Check long-press timer while finger is held on an app tile
+        if sess.state.press_app is .Some(app_idx) {
+            if !sess.state.long_press_fired && now_ns >= sess.state.press_start_ns + LONG_PRESS_NS {
+                sess.state.long_press_fired = true
+                sess.state.press_app = .None
+                sess.state.swipe_active = false
+                ui.android.cancel(mut sess.surface.inner.window)
+                sess.state.action_sheet_app = .Some(app_idx)
+                sess.state.pending_actions.push(.Haptic { kind: 1u8 })
+                sess.surface.inner.window.invalidate()
+            }
+        }
+        apply_pending_scroll(mut sess, now_ns)
+        ui.android.route(mut sess.surface.inner.window, mut sess.state, ev)
+        sess.surface.step(sess.state, handle)
+        let fid = launcher_core.search_field_id()
+        sess.editor_overlaid = if sess.state.mode is .Search { sess.surface.overlay(fid) } else { false }
+        if sess.reader_on {
+            let empty_acts: [ui.android.ReaderAction; 0] = []
+            sess.reader_buf = sess.surface.project_reader(empty_acts)
+        }
+        sess.surface.show(handle)
+    } else {
+        let x_dp = a.to_f32() / 16.0
+        let y_dp = b.to_f32() / 16.0
+        let swallowed = false
+
+        // Home swipe-up (App Drawer) & swipe-down (Notification Shade)
+        if kind == EV_DOWN {
+            sess.state.long_press_fired = false
+            sess.state.press_app = .None
+            if sess.state.mode is .Home && sess.state.action_sheet_app is .None && !sess.state.settings_open {
+                sess.state.swipe_active = true
+                sess.state.swipe_start_x = x_dp
+                sess.state.swipe_start_y = y_dp
+                sess.state.swipe_dy = 0.0
+            } else {
+                sess.state.swipe_active = false
+            }
+        } else if kind == EV_MOVE {
+            if sess.state.press_app is .Some(_) {
+                let mdx = std.f32.abs(x_dp - sess.state.press_x)
+                let mdy = std.f32.abs(y_dp - sess.state.press_y)
+                if mdx > 12.0 || mdy > 12.0 {
+                    sess.state.press_app = .None
+                }
+            }
+            if sess.state.swipe_active {
+                let dx = x_dp - sess.state.swipe_start_x
+                let dy = y_dp - sess.state.swipe_start_y
+                sess.state.swipe_dy = dy
+                if dy < -52.0 && std.f32.abs(dy) > std.f32.abs(dx) * 1.3 {
+                    sess.state.swipe_active = false
+                    sess.state.press_app = .None
+                    ui.android.cancel(mut sess.surface.inner.window)
+                    sess.state.mode = .Drawer
+                    sess.state.pending_actions.push(.Haptic { kind: 0u8 })
+                    sess.surface.inner.window.invalidate()
+                    swallowed = true
+                } else if dy > 64.0 && std.f32.abs(dy) > std.f32.abs(dx) * 1.3 {
+                    sess.state.swipe_active = false
+                    sess.state.press_app = .None
+                    ui.android.cancel(mut sess.surface.inner.window)
+                    sess.state.pending_actions.push(.ExpandShade)
+                    swallowed = true
+                }
+            }
+        } else if kind == EV_UP || kind == EV_SCROLL {
+            sess.state.swipe_active = false
+            sess.state.press_app = .None
+            if kind == EV_UP && sess.state.long_press_fired {
+                sess.state.long_press_fired = false
+                swallowed = true
+            }
+        }
+
+        if !swallowed {
+            ui.android.route(mut sess.surface.inner.window, mut sess.state, ev)
+            if kind == EV_DOWN && sess.state.action_sheet_app is .None && !sess.state.settings_open {
+                let pressed = sess.surface.inner.window.eph.press
+                if launcher_core.find_pressed_app(sess.state, pressed) is .Some(app_idx) {
+                    sess.state.press_app = .Some(app_idx)
+                    sess.state.press_start_ns = now_ns
+                    sess.state.press_x = x_dp
+                    sess.state.press_y = y_dp
+                    sess.surface.inner.window.invalidate()
+                }
+            }
+        }
+        apply_pending_scroll(mut sess, now_ns)
+    }
+
+    flush_actions(mut sess.state)
+
+    let ed_budget: u32 = if sess.editor_overlaid || sess.state.mode is .Search { 1u32 } else { 0u32 }
+    let flags = sess.surface.requests(ed_budget, false)
+    let has_back_layer = !(sess.state.mode is .Home) || sess.state.action_sheet_app is .Some(_) || sess.state.settings_open
+    if has_back_layer {
+        flags = flags | ui.android.REQ_BACK
+    }
+    if sess.state.press_app is .Some(_) {
+        flags = flags | ui.android.REQ_WANTS_FRAME
+    }
+    if sess.state.rail_scrubbing {
+        flags = flags | ui.android.REQ_CAPTURE
+    }
+    flags
+}
+
+@export("JNI_OnLoad")
+pub fn jni_on_load(vm: u64, reserved: u64) -> i32 needs { LauncherNative } {
+    let _ = reserved
+    LauncherNative.register_jni(vm)
+}
+
+@export("blood_android_open")
+pub fn android_open(snapshot: [u8]) -> u64 {
+    let surface = ui.android.Surface.new<launcher_core.Msg>(2048u64, .Dark)
+    let state = launcher_core.State {}
+    if !snapshot.is_empty() {
+        if try { std.text.from_utf8_slice(snapshot)? } is .Ok(text) {
+            if !text.is_empty() {
+                launcher_core.decode_prefs(mut state.prefs, text)
+            }
+        }
+    }
+    std.hot.box_new(Session { surface: move surface, state: move state })
+}
+
+@export("blood_android_close")
+pub fn android_close(handle: u64) -> bool {
+    std.hot.try_box_drop<Session>(handle)
+}
+
+@export("blood_android_event")
+pub fn android_event(
+    handle: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    now_ns: u64,
+    reduce_motion: bool,
+    text: [u8],
+) -> u32 needs { ui.WindowHost, LauncherNative } {
+    let .Some(sess) = std.hot.try_box_take<Session>(handle) else { return 0u32 }
+    let flags = handle_event(mut sess, handle, kind, mods, a, b, now_ns, reduce_motion, text)
+    std.hot.box_put(handle, move sess)
+    flags
+}
+
+@export("blood_android_snapshot")
+pub fn android_snapshot(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(sess) = std.hot.try_box_take<Session>(handle) else { return 0u64 }
+    let raw = launcher_core.encode_prefs(sess.state.prefs)
+    let bytes = std.bytes.of_str(raw)
+    let n = bytes.len()
+    if out.len() >= n {
+        let _ = std.slice.copy_bytes(mut out, bytes.view_of())
+    }
+    std.hot.box_put(handle, move sess)
+    n
+}
+
+@export("blood_android_editor")
+pub fn android_editor(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(sess) = std.hot.try_box_take<Session>(handle) else { return 0u64 }
+    let n = if sess.state.mode is .Search {
+        sess.state.search.write(sess.surface, launcher_core.search_field_id(), mut out)
+    } else {
+        0u64
+    }
+    std.hot.box_put(handle, move sess)
+    n
+}
+
+@export("blood_android_reader")
+pub fn android_reader(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(sess) = std.hot.try_box_take<Session>(handle) else { return 0u64 }
+    let n = if sess.reader_on && !sess.reader_buf.is_empty() {
+        let len = sess.reader_buf.len()
+        if out.len() >= len {
+            let _ = std.slice.copy_bytes(mut out, sess.reader_buf.view_of())
+        }
+        len
+    } else {
+        0u64
+    }
+    std.hot.box_put(handle, move sess)
+    n
+}
+
+pub fn main() -> u8 {
+    0u8
+}
