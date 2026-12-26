@@ -39,8 +39,9 @@ jobs:
           echo "ANDROID_JAR=$PLAT/android.jar" >> "$GITHUB_ENV"
           ls -la "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" "$BT/aapt2" "$BT/d8" "$BT/apksigner" "$PLAT/android.jar"
 
-      - name: Blood check and unit tests
+      - name: Blood fetch, check, and unit tests
         run: |
+          blood pkg fetch
           blood check
           blood test launcher_core
 
